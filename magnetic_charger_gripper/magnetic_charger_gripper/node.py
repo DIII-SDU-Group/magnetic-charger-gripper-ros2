@@ -394,6 +394,7 @@ class ChargerGripperNode(Node):
                 info=self.get_logger().info,
                 warn=self.get_logger().warn,
                 error=self.get_logger().error,
+                expected_latch=self._expected_latch,
             )
             # The board's runtime parameters exist only with the v2 serial
             # status stream; they are written once the link is up.
@@ -623,6 +624,13 @@ class ChargerGripperNode(Node):
             self.setpoint_needed_until_ = 0.0
         if self.controller_ is not None:
             self.controller_.link_closed(monotonic())
+
+    def _expected_latch(self, now: float) -> Optional[str]:
+        """The integrator's reason a latch while armed is expected (a cable
+        landing), from its bench interlock; None without one."""
+        interlock = self.bench_interlock_
+        check = getattr(interlock, "expected_latch", None) if interlock is not None else None
+        return check(now) if callable(check) else None
 
     def _vehicle_now(self) -> Optional[float]:
         """The vehicle's time in seconds for PX4 sample ages (gripper_safety.Px4State):

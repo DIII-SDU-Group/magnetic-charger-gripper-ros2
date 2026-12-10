@@ -17,6 +17,13 @@ destroyed when it cleans up or shuts down::
         def problem(self, now):
             return None if ... else "why the bench OPEN is refused"
 
+        def expected_latch(self, now):  # optional
+            return "a cable landing is in progress" if ... else None
+
+The same knowledge also says when a latch while PX4 reports the aircraft
+armed is expected (a cable landing): ``expected_latch(now)`` returns why, and
+the driver then logs that latch as information instead of a warning.
+
 An empty ``bench_interlock`` adds no checks. A class that cannot be loaded
 fails the configure transition: the driver never runs without the interlock
 it was configured with.
@@ -41,6 +48,12 @@ class BenchInterlock:
         self.node = node
 
     def problem(self, now: float) -> Optional[str]:
+        return None
+
+    def expected_latch(self, now: float) -> Optional[str]:
+        """Why a latch while PX4 reports the aircraft armed is expected now
+        (a cable landing in progress), or None: then it is unexpected and
+        logged as a warning. ``now`` as for ``problem``."""
         return None
 
     def destroy(self) -> None:

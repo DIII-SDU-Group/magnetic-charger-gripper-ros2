@@ -730,3 +730,46 @@ def test_a_restart_after_an_operator_open_adopts_the_board_and_writes_no_open(se
             controller.link_opened(now)
     assert "open" not in board.writes[restart_writes:]
     assert not controller.open_override
+
+
+@pytest.mark.parametrize("expected", [None, "a cable landing is in progress"])
+def test_a_latch_while_armed_is_information_during_a_cable_landing_and_a_warning_otherwise(expected):
+    """A soak (2026-12-10): every normal cable landing warned about its own latch.
+    The integrator's interlock says when a latch while armed is expected
+    (bench_interlock.BenchInterlock.expected_latch); the safety rule is the
+    same either way (a cable latch until a ground disarm)."""
+    board, px4 = Board(), Px4State()
+    infos, warns = [], []
+    controller = GripperController(board, px4=px4, info=infos.append, warn=warns.append,
+                                   expected_latch=lambda now: expected)
+    flying(px4, 0.0, thrust=0.9, acceleration_up=0.5)
+    controller.link_opened(0.0)
+    controller.board_frame(OPEN, 0.0)
+    controller.request("close", 0.1)
+    controller.board_frame(CLOSED, 1.0)
+    controller.board_frame(CLOSED, 2.0)  # logged once
+    assert controller.cable_latch_in_flight
+    latch_infos = [m for m in infos if "latched while PX4 reports the aircraft armed" in m]
+    latch_warns = [m for m in warns if "latched while PX4 reports the aircraft armed" in m]
+    if expected:
+        assert len(latch_infos) == 1 and expected in latch_infos[0] and latch_warns == []
+    else:
+        assert latch_infos == [] and len(latch_warns) == 1 and "no cable landing" in latch_warns[0]
+
+
+def test_a_failing_expected_latch_check_warns_and_keeps_the_latch_rule():
+    board, px4 = Board(), Px4State()
+    warns = []
+
+    def broken(now):
+        raise RuntimeError("no state estimate yet")
+
+    controller = GripperController(board, px4=px4, warn=warns.append, expected_latch=broken)
+    flying(px4, 0.0, thrust=0.9, acceleration_up=0.5)
+    controller.link_opened(0.0)
+    controller.board_frame(OPEN, 0.0)
+    controller.request("close", 0.1)
+    controller.board_frame(CLOSED, 1.0)
+    assert controller.cable_latch_in_flight
+    assert any("expected-latch check failed" in m for m in warns)
+    assert any("no cable landing" in m for m in warns)

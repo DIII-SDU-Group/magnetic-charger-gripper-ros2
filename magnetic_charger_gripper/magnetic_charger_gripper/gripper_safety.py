@@ -252,8 +252,12 @@ class GripperController:
         info: Logger = _noop,
         warn: Logger = _noop,
         error: Logger = _noop,
+        expected_latch: Callable[[float], Optional[str]] = lambda now: None,
     ) -> None:
         self._write = write
+        # Why a latch while armed is expected (a cable landing), or None
+        # (bench_interlock.BenchInterlock.expected_latch).
+        self._expected_latch = expected_latch
         self.feedback = feedback
         self.px4 = px4 if px4 is not None else Px4State()
         self._info, self._warn, self._error = info, warn, error
@@ -356,7 +360,17 @@ class GripperController:
                     self._withdraw_open(problem, now)
             if self.px4.armed(now):
                 if not self.cable_latch_in_flight:
-                    self._warn("Charger/gripper: the gripper latched while PX4 reports the aircraft armed (cable landing).")
+                    try:
+                        expected = self._expected_latch(now)
+                    except Exception as exc:  # an integrator's check must not stop the controller
+                        expected = None
+                        self._warn(f"Charger/gripper: the expected-latch check failed: {exc}.")
+                    if expected:
+                        self._info("Charger/gripper: the gripper latched while PX4 reports the aircraft armed: "
+                                   f"a cable landing ({expected}).")
+                    else:
+                        self._warn("Charger/gripper: the gripper latched while PX4 reports the aircraft armed, "
+                                   "with no cable landing in progress.")
                 self.cable_latch_in_flight = True
         elif status == GRIPPER_STATUS_OPEN:
             if self.open_requested_at is not None:

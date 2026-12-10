@@ -140,7 +140,10 @@ interlock, loaded when the node configures:
 `bench_interlock:="my_package.my_module:MyInterlock"`, a subclass of
 `magnetic_charger_gripper.bench_interlock.BenchInterlock`
 ([bench_interlock.py](magnetic_charger_gripper/magnetic_charger_gripper/bench_interlock.py)).
-An interlock that cannot be loaded fails the configure transition.
+An interlock that cannot be loaded fails the configure transition. Its
+optional `expected_latch(now)` names why a latch while armed is expected (a
+cable landing in progress): the driver then logs that latch as information
+instead of a warning. The latch rule is the same either way.
 
 ## Simulated board
 
