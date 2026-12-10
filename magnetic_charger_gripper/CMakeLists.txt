@@ -21,6 +21,12 @@ if(BUILD_TESTING)
   ament_add_pytest_test(magnetic_charger_gripper_bench_interlock_test
     test/test_bench_interlock.py
   )
+  ament_add_pytest_test(magnetic_charger_gripper_board_parameters_test
+    test/test_board_parameters.py
+  )
+  ament_add_pytest_test(magnetic_charger_gripper_testing_helpers_test
+    test/test_testing_helpers.py
+  )
   # The node against a fake board on a pseudo-terminal: lifecycle cycles,
   # kills and respawns, the OPEN gate and the bench override. The test's
   # conftest takes a ROS domain of its own.

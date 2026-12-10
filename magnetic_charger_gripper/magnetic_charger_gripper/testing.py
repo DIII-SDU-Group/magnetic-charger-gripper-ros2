@@ -22,8 +22,11 @@ Knobs for tests: ``drop_acks`` (answer nothing), ``corrupt_next_acks``
 
 from __future__ import annotations
 
+import ctypes
 import os
 import pty
+import signal
+import subprocess
 import select
 import threading
 import time
@@ -51,6 +54,49 @@ from magnetic_charger_gripper.protocol import (
     encode_status,
     xor_checksum,
 )
+
+
+_PR_SET_PDEATHSIG = 1
+
+
+def _die_with_parent() -> None:  # runs in the child, before exec
+    os.setsid()  # a process group of its own: the harness kills it whole
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+    except OSError:
+        pass
+    if os.getppid() == 1:  # the test died before prctl
+        os._exit(1)
+
+
+def spawn_test_process(args, **kwargs) -> subprocess.Popen:
+    """A node or board started by a test that cannot outlive the test.
+
+    The child gets a process group of its own (``kill_test_process`` ends the
+    whole group) and is killed by the kernel when the test process dies
+    (Linux ``PR_SET_PDEATHSIG``), also when a timeout SIGKILLs the test and
+    no teardown runs: a leftover driver stays in the ROS graph and breaks the
+    next run's tests ("still in the graph 30 s after it ended")."""
+    return subprocess.Popen(args, preexec_fn=_die_with_parent, **kwargs)
+
+
+def kill_test_process(process: subprocess.Popen | None, sig: int = signal.SIGKILL,
+                      timeout: float = 10.0) -> None:
+    """Ends a ``spawn_test_process`` child and everything in its group."""
+    if process is None or process.poll() is not None:
+        return  # exited and reaped: its pid may be reused, never signal it
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.wait(timeout=timeout)
 
 COMMAND_FRAME_TIMEOUT_S = 0.1
 

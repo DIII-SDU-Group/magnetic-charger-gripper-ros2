@@ -48,7 +48,7 @@ from std_msgs.msg import String  # noqa: E402
 PACKAGE = Path(__file__).resolve().parents[1]
 TEST_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PACKAGE))
-from magnetic_charger_gripper.testing import FakeBoard  # noqa: E402
+from magnetic_charger_gripper.testing import FakeBoard, kill_test_process, spawn_test_process  # noqa: E402
 
 NODE_SCRIPT = PACKAGE / "scripts/charger_gripper_node.py"
 INTERLOCK = "topic_bench_interlock:TopicBenchInterlock"
@@ -168,7 +168,7 @@ class Harness:
             args += ["-p", f"bench_interlock:={self.interlock}"]
         log = self.tmp / f"node_{len(self.logs)}.log"
         self.logs.append(log)
-        self.process = subprocess.Popen(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
+        self.process = spawn_test_process(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
         # Fresh clients: a client may still be matched with a killed process.
         for client in (self.change_state, self.gripper, self.bench):
             self.node.destroy_client(client)
@@ -200,8 +200,7 @@ class Harness:
         assert future.result().success is expect, f"transition {transition_id}\n{self.log_text()}"
 
     def kill_node(self, sig=signal.SIGKILL):
-        self.process.send_signal(sig)
-        self.process.wait(timeout=10.0)
+        kill_test_process(self.process, sig)
         # Let the old service go away before the respawn.
         time.sleep(0.5)
 
@@ -264,9 +263,8 @@ class Harness:
         return [byte for board in self.boards for byte in board.bytes_since(0.0)]
 
     def close(self):
-        if self.process is not None and self.process.poll() is None:
-            self.process.kill()
-            self.process.wait(timeout=10.0)
+        if self.process is not None:
+            kill_test_process(self.process)  # the whole group, even if it has exited
         self.clock_stop.set()
         self.executor.shutdown()
         self.node.destroy_node()

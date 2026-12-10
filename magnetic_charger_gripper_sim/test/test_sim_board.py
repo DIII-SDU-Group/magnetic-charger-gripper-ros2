@@ -7,6 +7,7 @@ Gazebo server) in a gz partition and ROS domain of their own, and fakes PX4.
 """
 
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -35,6 +36,7 @@ from rclpy.qos import (  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from magnetic_charger_gripper_interfaces.msg import BoardLinkStatus, GripperCommandState, GripperStatus  # noqa: E402
 from magnetic_charger_gripper_interfaces.srv import GripperCommand  # noqa: E402
+from magnetic_charger_gripper.testing import kill_test_process, spawn_test_process  # noqa: E402
 from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
 
 DRIVER = "/payload/charger_gripper/charger_gripper"
@@ -126,7 +128,7 @@ class Harness:
     def _spawn(self, name, args, extra_env=None):
         output = []
         env = dict(os.environ, PYTHONUNBUFFERED="1", **(extra_env or {}))
-        process = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        process = spawn_test_process(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         threading.Thread(target=lambda: output.extend(process.stdout), daemon=True).start()
         self.outputs[name] = output
         return process
@@ -218,9 +220,7 @@ class Harness:
 
     def close(self):
         for process in (self.driver, self.board):
-            if process is not None and process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
+            kill_test_process(process, signal.SIGTERM)  # the whole group
         self.latch.closed = True
         self.executor.shutdown()
         self.node.destroy_node()
@@ -257,8 +257,7 @@ def test_the_driver_arms_latches_writes_parameters_and_never_opens_by_itself(h):
     refused = h.command(True)
     assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
     # A driver restart while latched adopts CLOSE and never opens.
-    h.driver.kill()
-    h.driver.wait(timeout=10)
+    kill_test_process(h.driver)
     h.wait_gone(DRIVER)
     time.sleep(0.5)
     h.commanded.clear()
@@ -287,8 +286,7 @@ def test_a_board_restart_resends_the_parameters_and_a_live_change_reaches_the_bo
     assert h.call(client, request).results[0].successful
     h.wait(h.board_state, lambda s: "charger_power_threshold=120" in s.data)
     # The board powers on again: counter 0, defaults in force; the driver re-sends.
-    h.board.terminate()
-    h.board.wait(timeout=10)
+    kill_test_process(h.board, signal.SIGTERM)
     h.start_board()
     h.wait(h.board_state, lambda s: "charger_power_threshold=120" in s.data and "defaults=0" in s.data, 20.0)
 
