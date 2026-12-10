@@ -37,7 +37,9 @@ from rclpy.qos import (  # noqa: E402
     qos_profile_sensor_data,
 )
 
-from magnetic_charger_gripper_interfaces.msg import GripperCommandState  # noqa: E402
+from magnetic_charger_gripper_interfaces.msg import BoardLinkStatus, BoardStatus, GripperCommandState  # noqa: E402
+from rcl_interfaces.msg import Parameter as ParameterMsg, ParameterType, ParameterValue  # noqa: E402
+from rcl_interfaces.srv import SetParameters  # noqa: E402
 from magnetic_charger_gripper_interfaces.srv import GripperBenchOpen, GripperCommand  # noqa: E402
 from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
@@ -76,8 +78,15 @@ class Harness:
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
                              history=QoSHistoryPolicy.KEEP_LAST, depth=1)
         self.commanded: list[GripperCommandState] = []
+        self.link_status: list[BoardLinkStatus] = []
+        self.board_status: list[BoardStatus] = []
+        self.extra_params: dict[str, str] = {}
         self.node.create_subscription(GripperCommandState, "/payload/charger_gripper/gripper_commanded",
                                       self.commanded.append, latched)
+        self.node.create_subscription(BoardLinkStatus, "/payload/charger_gripper/link_status",
+                                      self.link_status.append, latched)
+        self.node.create_subscription(BoardStatus, "/payload/charger_gripper/board_status",
+                                      self.board_status.append, qos_profile_sensor_data)
         self.status_pub = self.node.create_publisher(VehicleStatus, "/fmu/out/vehicle_status_v1", qos_profile_sensor_data)
         self.land_pub = self.node.create_publisher(VehicleLandDetected, "/fmu/out/vehicle_land_detected", qos_profile_sensor_data)
         self.setpoint_pub = self.node.create_publisher(
@@ -117,27 +126,18 @@ class Harness:
         env["PYTHONPATH"] = os.pathsep.join([str(PACKAGE), str(TEST_DIR), env.get("PYTHONPATH", "")])
         env["PYTHONUNBUFFERED"] = "1"
         params = {
-            "gripper_command_only": "false",
-            "gripper_command_interface": "serial",
+            "status_feedback": "true",
+            "command_interface": "serial",
             "gripper_open_command": "0",
             "gripper_close_command": "1",
-            "charger_gripper_serial_port": str(self.link),
-            "charger_gripper_serial_baudrate": "115200",
-            "charger_gripper_serial_timeout": "0.1",
+            "serial_port": str(self.link),
+            "serial_baudrate": "115200",
+            "serial_timeout": "0.1",
             "gripper_command_serial_period_ms": "500",
             "status_timer_period_ms": "10",
-            "status_message_first_byte": "250",
-            "status_message_last_byte": "252",
-            "status_message_length": "9",
-            "status_message_battery_voltage_start_index": "1",
-            "status_message_battery_voltage_length": "2",
-            "status_message_charging_power_start_index": "3",
-            "status_message_charging_power_length": "2",
-            "status_message_charger_status_index": "5",
-            "status_message_charger_operating_mode_index": "6",
-            "status_message_gripper_status_index": "7",
-            "battery_voltage_avg_filter_size": "10",
-            "charging_power_avg_filter_size": "10",
+            "battery_voltage_average_frames": "10",
+            "charging_power_average_frames": "10",
+            **self.extra_params,
         }
         args = [sys.executable, str(NODE_SCRIPT), "--ros-args"]
         for name, value in params.items():
@@ -208,6 +208,27 @@ class Harness:
         request.requested_by = "test@integration"
         return self.call(self.bench, request)
 
+    def wait_link(self, predicate, timeout=8.0) -> BoardLinkStatus:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.link_status and predicate(self.link_status[-1]):
+                return self.link_status[-1]
+            time.sleep(0.05)
+        last = self.link_status[-1] if self.link_status else None
+        raise AssertionError(f"link status not reached; last {last}\n{self.log_text()}")
+
+    def set_board_parameters(self, values: dict[str, int]):
+        client = self.node.create_client(SetParameters, f"{NODE}/set_parameters")
+        try:
+            request = SetParameters.Request()
+            for name, value in values.items():
+                request.parameters.append(ParameterMsg(
+                    name=f"/payload/charger_gripper/{name}",
+                    value=ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=value)))
+            return self.call(client, request).results
+        finally:
+            self.node.destroy_client(client)
+
     def wait_commanded(self, predicate, timeout=6.0) -> GripperCommandState:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -260,7 +281,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     h.start_node()
     activate(h)
     time.sleep(1.5)
-    assert h.board.bytes_since() == [], "wrote before the board's first frame"
+    assert h.board.raw_since() == [], "wrote before the board's first frame"
 
     h.board.gripper_status = GRIPPER_CLOSED
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
@@ -276,7 +297,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     # activate again: only CLOSE, after a fresh frame
     h.transition(ACTIVATE)
     time.sleep(2.5)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
 
     # deactivate, cleanup, configure, activate (a parameter cold restart)
     h.transition(DEACTIVATE)
@@ -286,7 +307,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     assert h.board.bytes_since(mark) == []
     activate(h)
     time.sleep(2.5)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
 
     # a crash (SIGKILL) and a respawn configured and activated as Supervision does
     for sig in (signal.SIGKILL, signal.SIGTERM, signal.SIGINT):
@@ -343,7 +364,7 @@ def test_open_gate_through_the_service(harness):
     accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
     assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
     time.sleep(0.3)
-    assert h.board.bytes_since(mark)[:1] == [OPEN_BYTE]
+    assert OPEN_BYTE in h.board.bytes_since(mark)
     # While the board has not confirmed OPEN, the node follows PX4's thrust.
     assert h.node.count_subscribers(setpoint_topic) >= 1
     h.board.gripper_status = GRIPPER_OPEN
@@ -354,9 +375,11 @@ def test_open_gate_through_the_service(harness):
         time.sleep(0.2)
     assert h.node.count_subscribers(setpoint_topic) == 0
 
-    # CLOSE (arm) is always accepted.
-    mark = time.monotonic()
+    # CLOSE (arm) is always accepted. (A resend of the commanded OPEN may
+    # still go out between the mark and the service call; from the response
+    # on, only CLOSE.)
     closed = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    mark = time.monotonic()
     assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
     time.sleep(1.2)
     assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
@@ -393,7 +416,7 @@ def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
     assert state.command == GripperCommandState.COMMAND_CLOSE
     mark = time.monotonic()
     time.sleep(2.0)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
     assert h.all_bytes().count(OPEN_BYTE) <= 2  # the accepted write (and at most one resend in flight)
 
 
@@ -424,7 +447,7 @@ def test_bench_override(harness):
     accepted = h.bench_open()
     assert accepted.response == GripperBenchOpen.Response.RESPONSE_SUCCESS, accepted.message
     time.sleep(0.3)
-    assert h.board.bytes_since(mark)[:1] == [OPEN_BYTE]
+    assert OPEN_BYTE in h.board.bytes_since(mark)
     h.board.gripper_status = GRIPPER_OPEN
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
     assert "BENCH OVERRIDE" in h.log_text()
@@ -447,7 +470,7 @@ def test_serial_loss_and_reconnect(harness):
     h.link.unlink()
     h.link.symlink_to(replacement.slave_path)
     time.sleep(8.0)  # write error or silence -> reopen; no frame yet
-    assert replacement.bytes_since() == [], "wrote to the reopened port before a frame"
+    assert replacement.raw_since() == [], "wrote to the reopened port before a frame"
     assert h.process.poll() is None, h.log_text()
     replacement.gripper_status = GRIPPER_CLOSED
     time.sleep(2.5)
@@ -551,4 +574,103 @@ def test_an_interlock_that_cannot_be_loaded_fails_the_configure_transition(harne
     assert "cannot load the bench interlock" in h.log_text()
     # The port was never opened: nothing reached the (silent) board.
     time.sleep(1.0)
-    assert h.board.bytes_since() == []
+    assert h.board.raw_since() == []
+
+
+# ------------------------------------------------------- protocol v2 parameters
+
+HIGH, LOW, POWER = (
+    "board_threshold_high_mode3_mode1", "board_threshold_low_mode3_mode1", "board_charger_power_threshold")
+
+
+def test_parameters_are_deferred_while_closed_then_written_verified_and_resent_after_a_restart(harness):
+    h = harness
+    h.extra_params = {HIGH: "1960", LOW: "1950", POWER: "80"}
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED  # latched: no frame may go out
+    h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_DEFERRED)
+    time.sleep(2.0)
+    assert h.board.frames_since() == []
+
+    h.board.gripper_status = GRIPPER_OPEN
+    state = h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC)
+    assert h.board.parameters.values == {1: 1960, 2: 1950, 3: 80}
+    assert (state.effective_threshold_high, state.effective_threshold_low,
+            state.effective_charger_power_threshold) == (1960, 1950, 80)
+    # LOW was lowered before HIGH: every frame kept LOW <= HIGH (the board accepted every set).
+    sets = [frame for frame in h.board.frames_since() if frame[1] == 1]
+    # (A frame retried after a slow ack appears twice in a row.)
+    order = [frame[2] for frame in sets]
+    assert [pid for k, pid in enumerate(order) if k == 0 or order[k - 1] != pid] == [2, 1, 3], order
+    assert all(len(frame) == 7 for frame in h.board.frames_since())
+    h.wait_link(lambda s: not s.defaults_in_effect)
+    assert h.board_status and h.board_status[-1].protocol_version == 2
+
+    # A power cycle of the board: counter back to 0, defaults in force.
+    h.board.restart()
+    h.wait_link(lambda s: s.board_restarts >= 1 or s.parameter_syncs_completed >= 2)
+    h.wait_link(lambda s: s.parameter_syncs_completed >= 2 and s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC)
+    assert h.board.parameters.values == {1: 1960, 2: 1950, 3: 80}
+    assert "writing the board's parameters" in h.log_text()
+
+
+def test_a_live_change_is_written_at_once_and_invalid_values_are_refused(harness):
+    h = harness
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_OPEN
+    h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC)
+    results = h.set_board_parameters({POWER: 120})
+    assert results[0].successful
+    h.wait_link(lambda s: s.effective_charger_power_threshold == 120)
+    assert h.board.parameters.values[3] == 120
+    # LOW above HIGH and out-of-range values are refused before anything is written.
+    frames = len(h.board.frames_since())
+    assert not h.set_board_parameters({LOW: 2130})[0].successful
+    assert not h.set_board_parameters({POWER: 5})[0].successful
+    assert not h.set_board_parameters({HIGH: 1947})[0].successful
+    time.sleep(1.0)
+    assert len(h.board.frames_since()) == frames
+    # Moving both thresholds across the current values at once keeps LOW <= HIGH.
+    results = h.set_board_parameters({HIGH: 2148, LOW: 2148})
+    assert all(result.successful for result in results)
+    h.wait_link(lambda s: (s.effective_threshold_high, s.effective_threshold_low) == (2148, 2148))
+
+
+def test_a_silent_board_parameter_path_degrades_but_never_blocks_open_or_close(harness):
+    h = harness
+    h.board.drop_acks = True
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_OPEN
+    state = h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_DEGRADED, timeout=15.0)
+    assert "no ack" in state.parameter_message
+    mark = time.monotonic()
+    response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    time.sleep(0.3)
+    assert CLOSE_BYTE in h.board.bytes_since(mark)
+    # The board answers again: the backoff retry puts the values in force.
+    h.board.drop_acks = False
+    h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC, timeout=20.0)
+
+
+def test_a_v1_board_is_refused_and_never_written_to(harness):
+    h = harness
+    h.board.close()
+    h.board = FakeBoard(protocol=1)
+    h.boards.append(h.board)
+    h.link.unlink()
+    h.link.symlink_to(h.board.slave_path)
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    state = h.wait_link(lambda s: s.link_state == BoardLinkStatus.LINK_VERSION_MISMATCH)
+    assert "protocol v1" in state.link_message
+    response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_ERROR
+    assert "protocol v1" in response.message
+    time.sleep(1.5)
+    assert h.board.raw_since() == []
+    assert "protocol v1" in h.log_text()

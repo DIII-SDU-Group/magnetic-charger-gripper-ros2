@@ -2,10 +2,22 @@
 that integrate it.
 
 The driver opens ``FakeBoard.slave_path`` (or a symlink to it) as its serial
-port. The fake records every byte the driver writes and, while
-``gripper_status`` is not None, sends a status frame every ``period_s``
-(PROTOCOL.md: 0xFA, battery, power, charger status, operating mode, gripper,
-0xFC).
+port. The fake behaves as PROTOCOL.md describes a protocol v2 board:
+
+- while ``gripper_status`` is not None it sends a 15-byte status frame every
+  ``period_s`` with an incrementing counter and the "defaults in effect" flag
+  until a parameter is set;
+- it reads the driver's bytes as the firmware does: a 0xFB starts a 7-byte
+  command frame (any byte is data inside it; a wrong end byte or 100 ms
+  without a byte ends it with a "malformed" ack), and outside a frame 0x00
+  or 'o' is OPEN and 0x01 is CLOSE, every other byte ignored;
+- it applies set/get with the firmware's ranges and LOW <= HIGH and answers
+  every command frame with an ack.
+
+Knobs for tests: ``drop_acks`` (answer nothing), ``corrupt_next_acks``
+(bad checksums), ``restart()`` (counter and parameters back to power-on),
+``protocol=1`` (a v1 board: 9-byte frames, no parameter frames) and
+``on_received`` (called with each received byte).
 """
 
 from __future__ import annotations
@@ -16,38 +28,117 @@ import select
 import threading
 import time
 
+from magnetic_charger_gripper.protocol import (
+    ACK_BAD_CHECKSUM,
+    ACK_MALFORMED,
+    ACK_OK,
+    ACK_OUT_OF_RANGE,
+    ACK_UNKNOWN,
+    CLOSE_BYTE,
+    CMD_END,
+    CMD_FRAME_LEN,
+    CMD_START,
+    FLAG_DEFAULTS_IN_EFFECT,
+    FLAG_PO_HIGH,
+    OP_GET,
+    OP_SET,
+    OPEN_BYTE,
+    PARAMETERS,
+    THRESHOLD_HIGH,
+    THRESHOLD_LOW,
+    StatusFrame,
+    encode_ack,
+    encode_status,
+    xor_checksum,
+)
+
+COMMAND_FRAME_TIMEOUT_S = 0.1
+
+
+class FakeBoardParameters:
+    """The firmware's parameter rules (PROTOCOL.md)."""
+
+    def __init__(self) -> None:
+        self.values = {pid: spec.default for pid, spec in PARAMETERS.items()}
+        self.defaults_in_effect = True
+
+    def set(self, parameter_id: int, value: int) -> int:
+        spec = PARAMETERS.get(parameter_id)
+        if spec is None:
+            return ACK_UNKNOWN
+        if not spec.minimum <= value <= spec.maximum:
+            return ACK_OUT_OF_RANGE
+        if parameter_id == THRESHOLD_HIGH.id and self.values[THRESHOLD_LOW.id] > value:
+            return ACK_OUT_OF_RANGE
+        if parameter_id == THRESHOLD_LOW.id and value > self.values[THRESHOLD_HIGH.id]:
+            return ACK_OUT_OF_RANGE
+        self.values[parameter_id] = value
+        self.defaults_in_effect = False
+        return ACK_OK
+
 
 class FakeBoard:
-    """The board side of a pseudo-terminal: records bytes, sends status frames."""
+    """The board side of a pseudo-terminal."""
 
-    def __init__(self, period_s: float = 1.0):
+    def __init__(self, period_s: float = 1.0, protocol: int = 2):
         self.master, slave = pty.openpty()
         self.slave_path = os.ttyname(slave)
         os.close(slave)  # the driver opens it by path
         os.set_blocking(self.master, False)
-        self.received: list[tuple[float, int]] = []
+        self.protocol = protocol
+        self.received: list[tuple[float, int]] = []   # every byte
+        self.commands: list[tuple[float, int]] = []   # single command bytes, as the board reads them
+        self.frames: list[tuple[float, bytes]] = []   # complete command frames
+        self.acks_sent: list[bytes] = []
         self.gripper_status: int | None = None  # None: silent
         self.charger_status = 0
         self.operating_mode = 0
         self.battery_voltage_raw = 0x0900  # 1/100 V
         self.charging_power_raw = 0  # 1/10 W
+        self.sensed_current_raw = 2048
+        self.po_phase_high = False
+        self.counter = 0
+        self.parameters = FakeBoardParameters()
+        self.drop_acks = False
+        self.corrupt_next_acks = 0
         self.period_s = period_s
         # Called with each byte the driver writes, from the reader thread, as
         # it arrives (for tests that react to a command at once).
         self.on_received = None
         self.closed = False
+        self._frame = bytearray()
+        self._frame_time = 0.0
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    # ------------------------------------------------------------- frames
     def frame(self, gripper: int) -> bytes:
-        return bytes([
-            0xFA,
-            (self.battery_voltage_raw >> 8) & 0xFF, self.battery_voltage_raw & 0xFF,
-            (self.charging_power_raw >> 8) & 0xFF, self.charging_power_raw & 0xFF,
-            self.charger_status, self.operating_mode, gripper, 0xFC,
-        ])
+        if self.protocol == 1:
+            return bytes([
+                0xFA,
+                (self.battery_voltage_raw >> 8) & 0xFF, self.battery_voltage_raw & 0xFF,
+                (self.charging_power_raw >> 8) & 0xFF, self.charging_power_raw & 0xFF,
+                self.charger_status, self.operating_mode, gripper, 0xFC,
+            ])
+        flags = (FLAG_PO_HIGH if self.po_phase_high else 0) | (
+            FLAG_DEFAULTS_IN_EFFECT if self.parameters.defaults_in_effect else 0)
+        data = encode_status(StatusFrame(
+            counter=self.counter, battery_voltage_x100=self.battery_voltage_raw,
+            charging_power_x10=self.charging_power_raw, charger_status=self.charger_status,
+            operating_mode=self.operating_mode, gripper_status=gripper,
+            sensed_current_raw=self.sensed_current_raw, flags=flags))
+        self.counter = (self.counter + 1) & 0xFF
+        return data
 
+    def restart(self) -> None:
+        """A power cycle: the counter restarts at 0 and the defaults are back."""
+        with self._lock:
+            self.counter = 0
+            self.parameters = FakeBoardParameters()
+            self._frame.clear()
+
+    # ------------------------------------------------------------ the line
     def _run(self):
         next_frame = time.monotonic()
         while not self.closed:
@@ -57,25 +148,105 @@ class FakeBoard:
                     data = os.read(self.master, 1024)
                     now = time.monotonic()
                     with self._lock:
-                        self.received.extend((now, byte) for byte in data)
+                        for byte in data:
+                            self.received.append((now, byte))
+                            self._receive(byte, now)
                     if self.on_received is not None:
                         for byte in data:
                             self.on_received(byte)
             except OSError:
                 pass  # the driver has not opened the slave yet (EIO)
-            if self.gripper_status is not None and time.monotonic() >= next_frame:
+            now = time.monotonic()
+            with self._lock:
+                if self._frame and now - self._frame_time > COMMAND_FRAME_TIMEOUT_S:
+                    self._ack_partial(ACK_MALFORMED)
+            if self.gripper_status is not None and now >= next_frame:
                 try:
                     os.write(self.master, self.frame(self.gripper_status))
                 except OSError:
                     pass
                 next_frame = time.monotonic() + self.period_s
 
+    def _receive(self, byte: int, now: float) -> None:
+        if self.protocol == 1:
+            if byte in (OPEN_BYTE, ord("o"), CLOSE_BYTE):
+                self.commands.append((now, byte))
+            return
+        if self._frame:
+            self._frame_time = now
+            if len(self._frame) < CMD_FRAME_LEN - 1:
+                self._frame.append(byte)
+                return
+            if byte != CMD_END:
+                self._ack_partial(ACK_MALFORMED)
+                if byte == CMD_START:
+                    self._frame.append(byte)
+                return
+            self._frame.append(byte)
+            self._finish_frame(now)
+            return
+        if byte == CMD_START:
+            self._frame.append(byte)
+            self._frame_time = now
+        elif byte in (OPEN_BYTE, ord("o"), CLOSE_BYTE):
+            self.commands.append((now, byte))
+
+    def _finish_frame(self, now: float) -> None:
+        frame = bytes(self._frame)
+        self._frame.clear()
+        self.frames.append((now, frame))
+        op, parameter_id = frame[1], frame[2]
+        value = (frame[3] << 8) | frame[4]
+        value = value - 0x10000 if value & 0x8000 else value
+        if xor_checksum(frame[1:5]) != frame[5]:
+            status = ACK_BAD_CHECKSUM
+        elif op not in (OP_SET, OP_GET) or parameter_id not in PARAMETERS:
+            status = ACK_UNKNOWN
+        elif op == OP_SET:
+            status = self.parameters.set(parameter_id, value)
+        else:
+            status = ACK_OK
+        self._send_ack(op, parameter_id, status)
+
+    def _ack_partial(self, status: int) -> None:
+        op = self._frame[1] if len(self._frame) > 1 else 0
+        parameter_id = self._frame[2] if len(self._frame) > 2 else 0
+        self._frame.clear()
+        self._send_ack(op, parameter_id, status)
+
+    def _send_ack(self, op: int, parameter_id: int, status: int) -> None:
+        ack = encode_ack(op, parameter_id, self.parameters.values.get(parameter_id, 0), status)
+        if self.drop_acks:
+            return
+        if self.corrupt_next_acks > 0:
+            self.corrupt_next_acks -= 1
+            ack = ack[:6] + bytes([ack[6] ^ 0xFF]) + ack[7:]
+        self.acks_sent.append(ack)
+        try:
+            os.write(self.master, ack)
+        except OSError:
+            pass
+
+    # ----------------------------------------------------------- queries
     def send_now(self, gripper: int):
         os.write(self.master, self.frame(gripper))
 
+    def send_raw(self, data: bytes):
+        os.write(self.master, data)
+
     def bytes_since(self, since: float = 0.0) -> list[int]:
+        """The single command bytes the board read (OPEN 0x00, CLOSE 0x01)."""
+        with self._lock:
+            return [byte for when, byte in self.commands if when >= since]
+
+    def raw_since(self, since: float = 0.0) -> list[int]:
+        """Every byte the driver wrote, frames included."""
         with self._lock:
             return [byte for when, byte in self.received if when >= since]
+
+    def frames_since(self, since: float = 0.0) -> list[bytes]:
+        with self._lock:
+            return [frame for when, frame in self.frames if when >= since]
 
     def close(self):
         self.closed = True
