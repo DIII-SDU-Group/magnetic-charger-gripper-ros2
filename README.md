@@ -106,6 +106,10 @@ change (PROTOCOL.md, "What the driver does"); a change that is out of range or
 would put LOW above HIGH is refused by the node. The others are read when the
 node configures.
 
+The link's timers (reading, reconnecting, resending, the periodic state) run
+on a steady clock, so with `use_sim_time` the link works before `/clock` is
+published.
+
 Plus `bench_interlock` (relative name, default `""`), below. Environment:
 `CHARGER_GRIPPER_LOG_LEVEL` sets the log level; with `SIMULATION=true`,
 `CHARGER_GRIPPER_DEBUG_PORT` starts a debugpy listener.

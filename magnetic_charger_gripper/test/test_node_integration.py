@@ -81,6 +81,7 @@ class Harness:
         self.link_status: list[BoardLinkStatus] = []
         self.board_status: list[BoardStatus] = []
         self.extra_params: dict[str, str] = {}
+        self.node_params: dict[str, str] = {}
         self.node.create_subscription(GripperCommandState, "/payload/charger_gripper/gripper_commanded",
                                       self.commanded.append, latched)
         self.node.create_subscription(BoardLinkStatus, "/payload/charger_gripper/link_status",
@@ -142,6 +143,8 @@ class Harness:
         args = [sys.executable, str(NODE_SCRIPT), "--ros-args"]
         for name, value in params.items():
             args += ["-p", f"/payload/charger_gripper/{name}:={value}"]
+        for name, value in self.node_params.items():  # parameters with plain names
+            args += ["-p", f"{name}:={value}"]
         if self.interlock:  # rcl refuses an empty "-p name:=" value; the default is ""
             args += ["-p", f"bench_interlock:={self.interlock}"]
         log = self.tmp / f"node_{len(self.logs)}.log"
@@ -451,6 +454,28 @@ def test_bench_override(harness):
     h.board.gripper_status = GRIPPER_OPEN
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
     assert "BENCH OVERRIDE" in h.log_text()
+
+
+def test_with_sim_time_and_no_clock_the_link_runs_on_wall_time(harness):
+    """SIM: the node runs with use_sim_time, and /clock may come up only after
+    it is active. The link must not wait for it (the board does not), and the
+    silence check must not reopen the port (2026-12-10, int2)."""
+    h = harness
+    h.node_params["use_sim_time"] = "true"
+    h.board.gripper_status = GRIPPER_OPEN
+    h.start_node()
+    activate(h)
+    opened = time.monotonic()
+    # Without /clock a ROS-time timer never fires: the link would never be up.
+    h.wait_link(lambda s: s.link_state == BoardLinkStatus.LINK_OK, timeout=8.0)
+    h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC, timeout=6.0)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED, timeout=6.0)
+    time.sleep(max(0.0, 7.0 - (time.monotonic() - opened)))  # past the 5 s silence check
+    log = h.log_text()
+    assert "link lost" not in log and "reopened" not in log, log
+    assert "negative time" not in log and "Error" not in log, log
+    assert h.link_status[-1].link_state == BoardLinkStatus.LINK_OK
 
 
 def test_serial_loss_and_reconnect(harness):
