@@ -18,7 +18,16 @@ what it overrode, and an overridden OPEN stays commanded until a CLOSE.
   published, latched, on ``gripper_commanded`` (GripperCommandState);
 - the bench override (``bench_open``) also asks the integrator's bench
   interlock, the class the ``bench_interlock`` parameter names
-  (magnetic_charger_gripper.bench_interlock).
+  (magnetic_charger_gripper.bench_interlock);
+- protocol v2 (PROTOCOL.md): status frames and acks are framed, checked and
+  counted (magnetic_charger_gripper.protocol); a board of another protocol
+  version is reported and never driven;
+- the board's runtime parameters are written at start, after a board
+  restart or "defaults in effect", and on every change, each frame checked by
+  its ack (magnetic_charger_gripper.board_parameters); writes are deferred
+  while the board reports the gripper CLOSED;
+- every serial write (a command byte or a whole 7-byte frame) goes through
+  one writer, as one write() call: a frame is never split or interleaved.
 
 Parameters are plain ROS parameters with absolute names under
 ``/payload/charger_gripper/`` (README.md lists them); they are read when the
@@ -39,8 +48,12 @@ from rclpy.qos import (
 from rclpy.duration import Duration
 
 from std_msgs.msg import Float32
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from rcl_interfaces.msg import IntegerRange, ParameterDescriptor, SetParametersResult
 
 from magnetic_charger_gripper_interfaces.msg import (
+    BoardLinkStatus,
+    BoardStatus,
     ChargerOperatingMode,
     ChargerStatus,
     GripperCommandState,
@@ -56,14 +69,26 @@ from magnetic_charger_gripper.gripper_safety import (
     GripperController,
     Px4State,
 )
+from magnetic_charger_gripper.board_parameters import (
+    STATE_DEFERRED,
+    STATE_DEGRADED,
+    STATE_IN_SYNC,
+    STATE_SYNCING,
+    BoardParameterSync,
+)
 from magnetic_charger_gripper.protocol import (
-    FrameLayout,
+    CHARGER_POWER_THRES,
+    PROTOCOL_VERSION,
+    THRESHOLD_HIGH,
+    THRESHOLD_LOW,
+    Ack,
     MovingAverage,
-    parse_status_frame,
-    take_status_frames,
+    StatusFrame,
+    StreamParser,
+    parameter_problem,
 )
 
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 import traceback
 
@@ -72,6 +97,8 @@ import os
 import sys
 import gc
 
+# A debugpy listener for development (SIMULATION=true and a
+# CHARGER_GRIPPER_DEBUG_PORT); the driver itself always talks to a board.
 SIMULATION = os.environ.get('SIMULATION', 'false').lower() == 'true'
 
 # Reopen a lost or closed serial port this often (nothing is written until
@@ -93,6 +120,16 @@ ERROR_LOG_PERIOD_S = 5.0
 # server can manage them by name).
 PARAMETER_PREFIX = "/payload/charger_gripper/"
 GRIPPER_COMMAND_INTERFACES = ("serial", "gpio")
+# The board's runtime parameters (protocol v2): ROS parameter -> board id.
+BOARD_PARAMETERS = {
+    "/payload/charger_gripper/board_threshold_high_mode3_mode1": THRESHOLD_HIGH,
+    "/payload/charger_gripper/board_threshold_low_mode3_mode1": THRESHOLD_LOW,
+    "/payload/charger_gripper/board_charger_power_threshold": CHARGER_POWER_THRES,
+}
+# Board parameter writes need a board status frame at most this old that
+# reports the gripper OPEN.
+PARAMETER_WRITE_FRAME_MAX_AGE_S = 2.5
+LINK_STATUS_PERIOD_S = 1.0
 
 
 def keep_dtr_on_close(port: serial.Serial) -> None:
@@ -119,15 +156,11 @@ class ChargerGripperNode(Node):
 
         self.get_logger().info("Initializing Charger Gripper Node...")
 
-        self.simulation_ = True if os.getenv("SIMULATION", "false").lower() == "true" else False
 
-        # Logging of the status stream (10 Hz): an unknown status value is
-        # warned once per value; discarded frames once per 5 s with a count.
+        # Logging of the status stream: an unknown status value is warned
+        # once per value; the link's counters are on link_status.
         self._warned_values: set[tuple[str, int]] = set()
-        self._discarded_frames = 0
-        self._discarded_logged_at: float | None = None
 
-        self.get_logger().info("Simulation: {}".format(self.simulation_))
 
         log_level = os.environ.get('CHARGER_GRIPPER_LOG_LEVEL')
 
@@ -163,6 +196,12 @@ class ChargerGripperNode(Node):
         self.charger_operating_mode_pub_ = self.create_publisher(ChargerOperatingMode, "charger_operating_mode", pub_qos)
         self.charger_status_pub_ = self.create_publisher(ChargerStatus, "charger_status", pub_qos)
         self.gripper_commanded_pub_ = self.create_publisher(GripperCommandState, "gripper_commanded", latched_qos)
+        # Protocol v2: every valid status frame, and the link's and the board
+        # parameters' state (latched, on change and every 1 s), also on
+        # /diagnostics.
+        self.board_status_pub_ = self.create_publisher(BoardStatus, "board_status", pub_qos)
+        self.link_status_pub_ = self.create_publisher(BoardLinkStatus, "link_status", latched_qos)
+        self.diagnostics_pub_ = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
 
         # The OPEN gate's inputs. PX4's uXRCE-DDS topics are best effort.
         self.px4_ = Px4State()
@@ -187,6 +226,13 @@ class ChargerGripperNode(Node):
         self._declare_parameters()
 
         self.controller_ = None
+        self.parser_ = StreamParser()
+        self.parameter_sync_ = None
+        self.write_lock_ = Lock()
+        self.link_state_logged_ = None
+        self.last_board_frame_: StatusFrame | None = None
+        self.add_on_set_parameters_callback(self._validate_board_parameters)
+        self.add_post_set_parameters_callback(self._board_parameters_changed)
         self.ser_ = None
         self.serial_opened_at_ = 0.0
         self.pi_gpio_ = None
@@ -205,47 +251,51 @@ class ChargerGripperNode(Node):
     def _declare_parameters(self) -> None:
         """The driver's parameters with their defaults (the board's protocol,
         PROTOCOL.md); all are read when the node configures."""
-        self.declare_parameter("/payload/charger_gripper/gripper_command_only", False)
-        self.declare_parameter("/payload/charger_gripper/gripper_command_interface", "serial")
+        self.declare_parameter("/payload/charger_gripper/status_feedback", True)
+        self.declare_parameter("/payload/charger_gripper/command_interface", "serial")
         self.declare_parameter("/payload/charger_gripper/gripper_open_command", 0)
         self.declare_parameter("/payload/charger_gripper/gripper_close_command", 1)
-        self.declare_parameter("/payload/charger_gripper/charger_gripper_serial_port", "/dev/ttyACM0")
-        self.declare_parameter("/payload/charger_gripper/charger_gripper_serial_baudrate", 115200)
-        self.declare_parameter("/payload/charger_gripper/charger_gripper_serial_timeout", 0.1)
+        self.declare_parameter("/payload/charger_gripper/serial_port", "/dev/ttyACM0")
+        self.declare_parameter("/payload/charger_gripper/serial_baudrate", 115200)
+        self.declare_parameter("/payload/charger_gripper/serial_timeout", 0.1)
         self.declare_parameter("/payload/charger_gripper/gripper_command_serial_period_ms", 500)
-        self.declare_parameter("/payload/charger_gripper/charger_gripper_rpi_gpio_pin", 17)
+        self.declare_parameter("/payload/charger_gripper/gpio_pin", 17)
         self.declare_parameter("/payload/charger_gripper/status_timer_period_ms", 100)
-        self.declare_parameter("/payload/charger_gripper/status_message_first_byte", 250)
-        self.declare_parameter("/payload/charger_gripper/status_message_last_byte", 252)
-        self.declare_parameter("/payload/charger_gripper/status_message_length", 9)
-        self.declare_parameter("/payload/charger_gripper/status_message_battery_voltage_start_index", 1)
-        self.declare_parameter("/payload/charger_gripper/status_message_battery_voltage_length", 2)
-        self.declare_parameter("/payload/charger_gripper/status_message_charging_power_start_index", 3)
-        self.declare_parameter("/payload/charger_gripper/status_message_charging_power_length", 2)
-        self.declare_parameter("/payload/charger_gripper/status_message_charger_status_index", 5)
-        self.declare_parameter("/payload/charger_gripper/status_message_charger_operating_mode_index", 6)
-        self.declare_parameter("/payload/charger_gripper/status_message_gripper_status_index", 7)
-        self.declare_parameter("/payload/charger_gripper/battery_voltage_avg_filter_size", 5)
-        self.declare_parameter("/payload/charger_gripper/charging_power_avg_filter_size", 3)
+        self.declare_parameter("/payload/charger_gripper/battery_voltage_average_frames", 5)
+        self.declare_parameter("/payload/charger_gripper/charging_power_average_frames", 3)
+        # The board's runtime parameters (PROTOCOL.md), editable at run time:
+        # written to the board at once, LOW <= HIGH enforced here.
+        self.declare_parameter(
+            "/payload/charger_gripper/board_threshold_high_mode3_mode1", 2120,
+            ParameterDescriptor(description="Board THRESHOLD_HIGH_MODE3_MODE1 (raw ADC, high P&O phase)",
+                                integer_range=[IntegerRange(from_value=1948, to_value=4095, step=1)]))
+        self.declare_parameter(
+            "/payload/charger_gripper/board_threshold_low_mode3_mode1", 2000,
+            ParameterDescriptor(description="Board THRESHOLD_LOW_MODE3_MODE1 (raw ADC, low P&O phase); <= HIGH",
+                                integer_range=[IntegerRange(from_value=0, to_value=2148, step=1)]))
+        self.declare_parameter(
+            "/payload/charger_gripper/board_charger_power_threshold", 50,
+            ParameterDescriptor(description="Board CHARGER_POWER_THRES (W x 10): charging and closed at or above",
+                                integer_range=[IntegerRange(from_value=10, to_value=1000, step=1)]))
 
     def _parameter_problem(self) -> str | None:
         """Why the configured parameters cannot work, or None."""
-        interface = self.get_parameter("/payload/charger_gripper/gripper_command_interface").value
+        interface = self.get_parameter("/payload/charger_gripper/command_interface").value
         if interface not in GRIPPER_COMMAND_INTERFACES:
             return f"invalid gripper command interface {interface!r} (serial or gpio)"
         minimums = (
-            ("charger_gripper_serial_timeout", 0.01,
-             self.get_parameter("/payload/charger_gripper/charger_gripper_serial_timeout").value),
+            ("serial_timeout", 0.01,
+             self.get_parameter("/payload/charger_gripper/serial_timeout").value),
             ("gripper_command_serial_period_ms", 1,
              self.get_parameter("/payload/charger_gripper/gripper_command_serial_period_ms").value),
-            ("charger_gripper_rpi_gpio_pin", 0,
-             self.get_parameter("/payload/charger_gripper/charger_gripper_rpi_gpio_pin").value),
+            ("gpio_pin", 0,
+             self.get_parameter("/payload/charger_gripper/gpio_pin").value),
             ("status_timer_period_ms", 1,
              self.get_parameter("/payload/charger_gripper/status_timer_period_ms").value),
-            ("battery_voltage_avg_filter_size", 1,
-             self.get_parameter("/payload/charger_gripper/battery_voltage_avg_filter_size").value),
-            ("charging_power_avg_filter_size", 1,
-             self.get_parameter("/payload/charger_gripper/charging_power_avg_filter_size").value),
+            ("battery_voltage_average_frames", 1,
+             self.get_parameter("/payload/charger_gripper/battery_voltage_average_frames").value),
+            ("charging_power_average_frames", 1,
+             self.get_parameter("/payload/charger_gripper/charging_power_average_frames").value),
         )
         for name, minimum, value in minimums:
             if value < minimum:
@@ -287,40 +337,27 @@ class ChargerGripperNode(Node):
 
             self.get_logger().info("Configuration loaded.")
 
-            self.gripper_command_only_ = self.get_parameter("/payload/charger_gripper/gripper_command_only").value or self.simulation_
-            self.gripper_command_interface_ = self.get_parameter("/payload/charger_gripper/gripper_command_interface").value
+            self.gripper_command_only_ = not self.get_parameter("/payload/charger_gripper/status_feedback").value
+            self.gripper_command_interface_ = self.get_parameter("/payload/charger_gripper/command_interface").value
             self.gripper_open_command_ = self.get_parameter("/payload/charger_gripper/gripper_open_command").value
             self.gripper_close_command_ = self.get_parameter("/payload/charger_gripper/gripper_close_command").value
 
-            self.charger_gripper_serial_port_ = self.get_parameter("/payload/charger_gripper/charger_gripper_serial_port").value
-            self.charger_gripper_serial_baudrate_ = self.get_parameter("/payload/charger_gripper/charger_gripper_serial_baudrate").value
-            self.charger_gripper_serial_timeout_ = self.get_parameter("/payload/charger_gripper/charger_gripper_serial_timeout").value
+            self.charger_gripper_serial_port_ = self.get_parameter("/payload/charger_gripper/serial_port").value
+            self.charger_gripper_serial_baudrate_ = self.get_parameter("/payload/charger_gripper/serial_baudrate").value
+            self.charger_gripper_serial_timeout_ = self.get_parameter("/payload/charger_gripper/serial_timeout").value
             self.gripper_command_serial_period_ms_ = self.get_parameter("/payload/charger_gripper/gripper_command_serial_period_ms").value
-            self.charger_gripper_rpi_gpio_pin_ = self.get_parameter("/payload/charger_gripper/charger_gripper_rpi_gpio_pin").value
+            self.charger_gripper_rpi_gpio_pin_ = self.get_parameter("/payload/charger_gripper/gpio_pin").value
             self.status_timer_period_ms_ = self.get_parameter("/payload/charger_gripper/status_timer_period_ms").value
 
             # The board's status stream is the gripper's feedback.
-            self.feedback_ = not self.gripper_command_only_ and not self.simulation_
+            self.feedback_ = not self.gripper_command_only_
             # The serial port carries the status stream, the commands, or both.
-            self.uses_serial_ = not self.simulation_ and (
-                self.gripper_command_interface_ == "serial" or self.feedback_)
+            self.uses_serial_ = self.gripper_command_interface_ == "serial" or self.feedback_
 
             if self.feedback_:
-                self.status_message_first_byte_ = self.get_parameter("/payload/charger_gripper/status_message_first_byte").value
-                self.status_message_last_byte_ = self.get_parameter("/payload/charger_gripper/status_message_last_byte").value
-                self.status_message_length_ = self.get_parameter("/payload/charger_gripper/status_message_length").value
-                self.frame_layout_ = FrameLayout(
-                    battery_voltage_start_index=self.get_parameter("/payload/charger_gripper/status_message_battery_voltage_start_index").value,
-                    battery_voltage_length=self.get_parameter("/payload/charger_gripper/status_message_battery_voltage_length").value,
-                    charging_power_start_index=self.get_parameter("/payload/charger_gripper/status_message_charging_power_start_index").value,
-                    charging_power_length=self.get_parameter("/payload/charger_gripper/status_message_charging_power_length").value,
-                    charger_status_index=self.get_parameter("/payload/charger_gripper/status_message_charger_status_index").value,
-                    charger_operating_mode_index=self.get_parameter("/payload/charger_gripper/status_message_charger_operating_mode_index").value,
-                    gripper_status_index=self.get_parameter("/payload/charger_gripper/status_message_gripper_status_index").value,
-                )
                 # The board sends instantaneous values; the averages are the driver's.
-                self.battery_voltage_average_ = MovingAverage(self.get_parameter("/payload/charger_gripper/battery_voltage_avg_filter_size").value)
-                self.charging_power_average_ = MovingAverage(self.get_parameter("/payload/charger_gripper/charging_power_avg_filter_size").value)
+                self.battery_voltage_average_ = MovingAverage(self.get_parameter("/payload/charger_gripper/battery_voltage_average_frames").value)
+                self.charging_power_average_ = MovingAverage(self.get_parameter("/payload/charger_gripper/charging_power_average_frames").value)
 
             # A missing or broken interlock fails the configure transition.
             interlock = self.get_parameter("bench_interlock").value
@@ -334,7 +371,8 @@ class ChargerGripperNode(Node):
             if self.bench_interlock_ is not None:
                 self.get_logger().info(f"Bench interlock: {interlock}.")
 
-            self.received_data_ = bytearray()
+            self.parser_ = StreamParser()
+            self.last_board_frame_ = None
             self.gripper_status_msg_ = GripperStatus()
 
             # A fresh commanded state: UNKNOWN until the board's first frame
@@ -347,6 +385,22 @@ class ChargerGripperNode(Node):
                 warn=self.get_logger().warn,
                 error=self.get_logger().error,
             )
+            # The board's runtime parameters exist only with the v2 serial
+            # status stream; they are written once the link is up.
+            self.parameter_sync_ = None
+            if self.feedback_:
+                self.parameter_sync_ = BoardParameterSync(
+                    self._write_frame,
+                    desired=self._desired_board_parameters,
+                    may_send=self._parameter_write_problem,
+                    info=self.get_logger().info,
+                    warn=self.get_logger().warn,
+                    error=self.get_logger().error,
+                )
+                problem = self.parameter_sync_.desired_changed()
+                if problem:
+                    self.get_logger().fatal(f"ChargerGripperNode.on_configure(): board parameters: {problem}")
+                    return TransitionCallbackReturn.FAILURE
 
             return TransitionCallbackReturn.SUCCESS
         except Exception:
@@ -370,6 +424,7 @@ class ChargerGripperNode(Node):
         # Nothing is written: the board keeps its state.
         self._stop_io()
         self.controller_ = None
+        self.parameter_sync_ = None
         self._destroy_bench_interlock()
         gc.collect()
 
@@ -394,11 +449,8 @@ class ChargerGripperNode(Node):
                 self._open_serial()
                 self.serial_reconnect_timer_ = self.create_timer(
                     SERIAL_RECONNECT_PERIOD_S, self._serial_reconnect_callback)
-            elif self.simulation_:
-                self.get_logger().info("ChargerGripperNode.on_activate(): Simulation mode. Not opening serial port.")
-                self.controller_.link_opened(monotonic())
 
-            if self.gripper_command_interface_ == "gpio" and not self.simulation_:
+            if self.gripper_command_interface_ == "gpio":
                 # Only GPIO-wired aircraft need the pigpio daemon client. The
                 # pin is not touched until the first command.
                 import pigpio
@@ -410,21 +462,20 @@ class ChargerGripperNode(Node):
                 if not self.uses_serial_:
                     self.controller_.link_opened(monotonic())
 
-            if not self.simulation_:
-                # Resends the commanded state (serial) / level (GPIO), only
-                # after a fresh frame, and withdraws an unconfirmed OPEN.
-                self.get_logger().info("ChargerGripperNode.on_activate(): Starting gripper command timer.")
-                self.serial_gripper_cmd_timer_ = self.create_timer(
-                    timer_period_sec=self.gripper_command_serial_period_ms_ / 1000.0,
-                    callback=self.send_serial_gripper_cmd_callback
-                )
+            # Resends the commanded state (serial) / level (GPIO), only
+            # after a fresh frame, and withdraws an unconfirmed OPEN.
+            self.get_logger().info("ChargerGripperNode.on_activate(): Starting gripper command timer.")
+            self.serial_gripper_cmd_timer_ = self.create_timer(
+                timer_period_sec=self.gripper_command_serial_period_ms_ / 1000.0,
+                callback=self.send_serial_gripper_cmd_callback
+            )
 
             self.status_timer_ = self.create_timer(
                 self.status_timer_period_ms_ / 1000,
                 self.status_timer_callback
             )
             self.commanded_state_timer_ = self.create_timer(
-                COMMANDED_STATE_PERIOD_S, self.publish_commanded_state)
+                COMMANDED_STATE_PERIOD_S, self._periodic_state_callback)
 
             self.gripper_command_srv_ = self.create_service(
                 GripperCommand,
@@ -503,16 +554,6 @@ class ChargerGripperNode(Node):
         self.get_logger().warn(  # log: edge _warned_values
             f"Received unknown {kind} {value}. Publishing anyways (warned once per value).")
 
-    def _note_discarded_frames(self, dropped: int) -> None:
-        """Frames with a wrong last byte: one WARN per 5 s with the running count."""
-        self._discarded_frames += dropped
-        now = monotonic()
-        if self._discarded_logged_at is not None and now - self._discarded_logged_at < 5.0:
-            return
-        self._discarded_logged_at = now
-        self.get_logger().warn(  # log: throttled 5 s
-            f"Received wrong status message last byte: {self._discarded_frames} frame(s) discarded so far.")
-
     def on_error(
         self,
         state: State
@@ -552,6 +593,8 @@ class ChargerGripperNode(Node):
                     self.get_logger().warn(f"ChargerGripperNode: could not destroy {name}: {exc}")
                 setattr(self, name, None)
         self._close_serial()
+        if self.parameter_sync_ is not None:
+            self.parameter_sync_.link_lost()
         if self.pi_gpio_ is not None:
             try:
                 # pigpio leaves the pin's level as it is.
@@ -581,7 +624,7 @@ class ChargerGripperNode(Node):
             self.get_logger().warn(f"ChargerGripperNode: could not clear HUPCL on the serial port: {exc}")
         self.ser_ = port
         self.serial_opened_at_ = monotonic()
-        self.received_data_ = bytearray()
+        self.parser_.reset()
         self.controller_.link_opened(monotonic())
         self.get_logger().info("ChargerGripperNode: serial port open; waiting for the board's status frame before writing.")
 
@@ -598,6 +641,8 @@ class ChargerGripperNode(Node):
         self._close_serial()
         if self.controller_ is not None:
             self.controller_.link_lost(f"{type(exc).__name__}: {exc}", monotonic())
+        if self.parameter_sync_ is not None:
+            self.parameter_sync_.link_lost()
         self.publish_commanded_state()
 
     def _serial_reconnect_callback(self) -> None:
@@ -613,7 +658,9 @@ class ChargerGripperNode(Node):
                     return
                 self._close_serial()
                 self.controller_.link_lost(
-                    f"no status frame for {now - last:.1f} s; reopening the serial port", now)
+                    f"no valid status frame for {now - last:.1f} s; reopening the serial port", now)
+                if self.parameter_sync_ is not None:
+                    self.parameter_sync_.link_lost()
             self._open_serial()
             self.get_logger().info("ChargerGripperNode: serial port reopened.")  # log: edge (the port was reopened)
             self.publish_commanded_state()
@@ -623,8 +670,6 @@ class ChargerGripperNode(Node):
     def _write_gripper_command(self, command: str) -> None:
         """The controller's writer; raises on an I/O error."""
         value = self.gripper_open_command_ if command == "open" else self.gripper_close_command_
-        if self.simulation_:
-            return
         if self.gripper_command_interface_ == "gpio":
             if self.pi_gpio_ is None:
                 raise RuntimeError("pigpio is not connected")
@@ -635,9 +680,76 @@ class ChargerGripperNode(Node):
                 self.pi_gpio_.set_mode(self.charger_gripper_rpi_gpio_pin_, self.pigpio_.OUTPUT)
                 self.gpio_output_set_ = True
             return
-        if self.ser_ is None:
-            raise RuntimeError("serial port is not open")
-        self.ser_.write(bytes([value]))
+        self._serial_write(bytes([value]))
+
+    def _serial_write(self, data: bytes) -> None:
+        """The single serial writer: a command byte or a whole frame, as one
+        write() call, never interleaved with another write. Raises on an I/O
+        error (the caller closes the link: a partial frame is never
+        continued, and the board drops it after 100 ms)."""
+        with self.write_lock_:
+            if self.ser_ is None:
+                raise RuntimeError("serial port is not open")
+            written = self.ser_.write(data)
+            if written is not None and written != len(data):
+                raise RuntimeError(f"short write: {written} of {len(data)} bytes")
+
+    def _write_frame(self, frame: bytes) -> bool:
+        """The parameter sync's writer: True when the whole frame was written."""
+        try:
+            self._serial_write(frame)
+            return True
+        except Exception as exc:
+            self._serial_lost("_write_frame", exc)
+            return False
+
+    # ------------------------------------------------- board parameters
+    def _desired_board_parameters(self) -> dict:
+        """Read at each use: on configure and on every change."""
+        return {
+            THRESHOLD_HIGH.id: int(self.get_parameter("/payload/charger_gripper/board_threshold_high_mode3_mode1").value),
+            THRESHOLD_LOW.id: int(self.get_parameter("/payload/charger_gripper/board_threshold_low_mode3_mode1").value),
+            CHARGER_POWER_THRES.id: int(self.get_parameter("/payload/charger_gripper/board_charger_power_threshold").value),
+        }
+
+    def _validate_board_parameters(self, parameters) -> SetParametersResult:
+        """Refuse an out-of-range board parameter or LOW > HIGH (the board
+        would refuse it too)."""
+        changed = {p.name: p.value for p in parameters if p.name in BOARD_PARAMETERS}
+        if not changed:
+            return SetParametersResult(successful=True)
+        values = {}
+        for name, spec in BOARD_PARAMETERS.items():
+            value = changed.get(name, self.get_parameter(name).value if self.has_parameter(name) else spec.default)
+            if not isinstance(value, int) or isinstance(value, bool):
+                return SetParametersResult(successful=False, reason=f"{name} must be an integer")
+            values[spec.id] = value
+        problem = parameter_problem(values)
+        return SetParametersResult(successful=problem is None, reason=problem or "")
+
+    def _board_parameters_changed(self, parameters) -> None:
+        """A live change (the configuration server, ros2 param set): write it
+        to the board at once (on the next tick)."""
+        if self.parameter_sync_ is None or not any(p.name in BOARD_PARAMETERS for p in parameters):
+            return
+        problem = self.parameter_sync_.desired_changed()
+        if problem:
+            self.get_logger().error(f"Charger/gripper: board parameters not applied: {problem}")
+
+    def _parameter_write_problem(self, now: float) -> str | None:
+        """Why no parameter frame may be written now, or None. A frame whose
+        start byte got lost would turn its 0x00 bytes into OPEN commands, so
+        frames go out only while the board reports the gripper OPEN."""
+        if self.ser_ is None or self.controller_ is None or not self.controller_.ready():
+            return "the board link is not up"
+        if self.parser_.version_mismatch:
+            return "the board speaks another protocol version"
+        frame, last = self.last_board_frame_, self.parser_.last_status_time
+        if frame is None or last is None or now - last > PARAMETER_WRITE_FRAME_MAX_AGE_S:
+            return "no fresh board status frame"
+        if frame.gripper_status != GripperStatus.GRIPPER_STATUS_OPEN:
+            return "the board reports the gripper CLOSED (a lost frame byte could open it)"
+        return None
 
     # ------------------------------------------------------------- callbacks
     def status_timer_callback(self):
@@ -656,14 +768,25 @@ class ChargerGripperNode(Node):
                 except Exception as exc:
                     self._serial_lost("status_timer_callback", exc)
                     return
+                now = monotonic()
                 if data:
-                    frames, dropped = take_status_frames(
-                        self.received_data_, data, self.status_message_first_byte_,
-                        self.status_message_last_byte_, self.status_message_length_)
-                    if dropped:
-                        self._note_discarded_frames(dropped)
-                    for frame in frames:
-                        self.parse_and_publish_data(frame)
+                    events, notes = self.parser_.feed(data, now)
+                    restarted = any(note.startswith("board restart") for note in notes)
+                    for note in notes:
+                        self.get_logger().warn(f"Charger/gripper: {note}.")  # log: edge (a restart or a gap)
+                    for event in events:
+                        if isinstance(event, StatusFrame):
+                            self.parse_and_publish_data(event, restarted=restarted)
+                            restarted = False
+                        elif isinstance(event, Ack) and self.parameter_sync_ is not None:
+                            self.parameter_sync_.on_ack(event, now)
+                else:
+                    self.parser_.flush_stale(now)
+                self._check_version(now)
+                if self.parameter_sync_ is not None:
+                    self.parameter_sync_.tick(now)
+                    if self.parameter_sync_.take_dirty():
+                        self.publish_link_status()
             else:
                 # No status stream: report the commanded state, as before.
                 gripper_status_msg = GripperStatus()
@@ -733,6 +856,126 @@ class ChargerGripperNode(Node):
         except Exception as exc:
             self._log_callback_error("send_serial_gripper_cmd_callback", exc)
 
+    def _periodic_state_callback(self):
+        self.publish_commanded_state()
+        self.publish_link_status()
+
+    def _check_version(self, now: float) -> None:
+        """A board of another protocol version is never driven: report it."""
+        problem = None
+        if self.parser_.version_mismatch:
+            stats = self.parser_.stats
+            kind = "protocol v1" if stats.v1_frames else "an unknown protocol version"
+            problem = (f"the board sends {kind} status frames; this driver needs protocol "
+                       f"v{PROTOCOL_VERSION} firmware and writes nothing to it")
+        if self.controller_ is not None and self.controller_.link_problem != problem:
+            self.controller_.link_problem = problem
+            self.controller_.dirty = True
+            if problem:
+                self.get_logger().error(f"Charger/gripper: {problem}.")  # log: edge (version mismatch)
+            else:
+                self.get_logger().info("Charger/gripper: protocol v2 frames received.")  # log: edge
+            self.publish_link_status()
+
+    def _link_state(self, now: float) -> tuple[int, str]:
+        if self.ser_ is None:
+            return BoardLinkStatus.LINK_DISCONNECTED, "the serial port is not open"
+        if self.parser_.version_mismatch:
+            return BoardLinkStatus.LINK_VERSION_MISMATCH, self.controller_.link_problem or "protocol version mismatch"
+        last = self.parser_.last_status_time
+        if last is None:
+            return BoardLinkStatus.LINK_WAITING, "no valid status frame since the port opened"
+        if now - last > PARAMETER_WRITE_FRAME_MAX_AGE_S:
+            return BoardLinkStatus.LINK_WAITING, f"the last valid status frame is {now - last:.1f} s old"
+        return BoardLinkStatus.LINK_OK, "status frames arrive"
+
+    def publish_link_status(self):
+        try:
+            if self.controller_ is None or not self.active_ or not self.feedback_:
+                return
+            now = monotonic()
+            state, message = self._link_state(now)
+            stats = self.parser_.stats
+            msg = BoardLinkStatus()
+            msg.stamp = self.get_clock().now().to_msg()
+            msg.protocol_version = PROTOCOL_VERSION
+            msg.link_state = state
+            msg.link_message = message
+            last = self.parser_.last_status_time
+            msg.last_frame_age_s = -1.0 if last is None else float(now - last)
+            msg.status_frames = stats.status_frames
+            msg.acks = stats.acks
+            msg.lost_frames = stats.lost_frames
+            msg.bad_checksum = stats.bad_checksum
+            msg.bad_end = stats.bad_end
+            msg.truncated = stats.truncated
+            msg.wrong_version = stats.wrong_version
+            msg.v1_frames = stats.v1_frames
+            msg.skipped_bytes = stats.skipped_bytes
+            msg.board_restarts = stats.board_restarts
+            sync = self.parameter_sync_
+            states = {STATE_SYNCING: BoardLinkStatus.PARAMETERS_SYNCING, STATE_IN_SYNC: BoardLinkStatus.PARAMETERS_IN_SYNC,
+                      STATE_DEFERRED: BoardLinkStatus.PARAMETERS_DEFERRED, STATE_DEGRADED: BoardLinkStatus.PARAMETERS_DEGRADED}
+            msg.parameter_state = BoardLinkStatus.PARAMETERS_UNKNOWN if sync is None else states.get(
+                sync.state, BoardLinkStatus.PARAMETERS_UNKNOWN)
+            msg.parameter_message = "" if sync is None else sync.message
+            msg.defaults_in_effect = bool(sync is not None and sync.defaults_in_effect)
+            desired = (sync.desired if sync is not None else None) or {}
+            effective = sync.effective if sync is not None else {}
+            msg.desired_threshold_high = int(desired.get(THRESHOLD_HIGH.id, -1))
+            msg.desired_threshold_low = int(desired.get(THRESHOLD_LOW.id, -1))
+            msg.desired_charger_power_threshold = int(desired.get(CHARGER_POWER_THRES.id, -1))
+            msg.effective_threshold_high = int(-1 if effective.get(THRESHOLD_HIGH.id) is None else effective[THRESHOLD_HIGH.id])
+            msg.effective_threshold_low = int(-1 if effective.get(THRESHOLD_LOW.id) is None else effective[THRESHOLD_LOW.id])
+            msg.effective_charger_power_threshold = int(
+                -1 if effective.get(CHARGER_POWER_THRES.id) is None else effective[CHARGER_POWER_THRES.id])
+            if sync is not None:
+                msg.parameter_frames_sent = sync.frames_sent
+                msg.parameter_acks_unsolicited = sync.acks_unsolicited
+                msg.parameter_acks_malformed = sync.acks_malformed
+                msg.parameter_syncs_completed = sync.syncs_completed
+                msg.parameter_syncs_failed = sync.syncs_failed
+            self.link_status_pub_.publish(msg)
+            self._publish_diagnostics(msg)
+        except Exception as exc:
+            self._log_callback_error("publish_link_status", exc)
+
+    def _publish_diagnostics(self, link: BoardLinkStatus) -> None:
+        status = DiagnosticStatus()
+        status.name = f"{self.get_fully_qualified_name()}: board link"
+        status.hardware_id = "magnetic charger/gripper board"
+        if link.link_state == BoardLinkStatus.LINK_VERSION_MISMATCH or (
+                link.link_state != BoardLinkStatus.LINK_OK and self.ser_ is None):
+            status.level = DiagnosticStatus.ERROR
+        elif link.link_state != BoardLinkStatus.LINK_OK or link.parameter_state == BoardLinkStatus.PARAMETERS_DEGRADED:
+            status.level = DiagnosticStatus.WARN
+        else:
+            status.level = DiagnosticStatus.OK
+        status.message = link.link_message if link.link_state != BoardLinkStatus.LINK_OK else (
+            link.parameter_message or "ok")
+        frame = self.last_board_frame_
+        values = {
+            "status_frames": link.status_frames, "lost_frames": link.lost_frames,
+            "bad_checksum": link.bad_checksum, "bad_end": link.bad_end, "truncated": link.truncated,
+            "wrong_version": link.wrong_version, "v1_frames": link.v1_frames,
+            "board_restarts": link.board_restarts, "last_frame_age_s": f"{link.last_frame_age_s:.2f}",
+            "parameters": link.parameter_message,
+            "threshold_high (desired/in force)": f"{link.desired_threshold_high}/{link.effective_threshold_high}",
+            "threshold_low (desired/in force)": f"{link.desired_threshold_low}/{link.effective_threshold_low}",
+            "charger_power_threshold (desired/in force)":
+                f"{link.desired_charger_power_threshold}/{link.effective_charger_power_threshold}",
+        }
+        if frame is not None:
+            values.update({
+                "sensed_current_raw": frame.sensed_current_raw, "po_phase_high": frame.po_phase_high,
+                "defaults_in_effect": frame.defaults_in_effect, "frame_counter": frame.counter,
+            })
+        status.values = [KeyValue(key=key, value=str(value)) for key, value in values.items()]
+        array = DiagnosticArray()
+        array.header.stamp = link.stamp
+        array.status = [status]
+        self.diagnostics_pub_.publish(array)
+
     def publish_commanded_state(self):
         try:
             if self.controller_ is None or not self.active_:
@@ -753,13 +996,31 @@ class ChargerGripperNode(Node):
         except Exception as exc:
             self._log_callback_error("publish_commanded_state", exc)
 
-    def parse_and_publish_data(self, frame: bytes):
-        fields = parse_status_frame(frame, self.frame_layout_)
-        battery_voltage = self.battery_voltage_average_.add(fields.battery_voltage_raw)
-        charging_power = self.charging_power_average_.add(fields.charging_power_raw)
-        charger_status = fields.charger_status
-        charger_operating_mode = fields.charger_operating_mode
-        gripper_status = fields.gripper_status
+    def parse_and_publish_data(self, frame: StatusFrame, *, restarted: bool = False):
+        now_mono = monotonic()
+        self.last_board_frame_ = frame
+        battery_voltage = self.battery_voltage_average_.add(frame.battery_voltage_x100)
+        charging_power = self.charging_power_average_.add(frame.charging_power_x10)
+        charger_status = frame.charger_status
+        charger_operating_mode = frame.operating_mode
+        gripper_status = frame.gripper_status
+
+        board_msg = BoardStatus()
+        board_msg.stamp = self.get_clock().now().to_msg()
+        board_msg.protocol_version = PROTOCOL_VERSION
+        board_msg.frame_counter = frame.counter
+        board_msg.battery_voltage_v = frame.battery_voltage_x100 / 100.0
+        board_msg.charging_power_w = frame.charging_power_x10 / 10.0
+        board_msg.charger_status = charger_status
+        board_msg.operating_mode = charger_operating_mode
+        board_msg.gripper_status = gripper_status
+        board_msg.sensed_current_raw = frame.sensed_current_raw
+        board_msg.flags = frame.flags
+        board_msg.po_phase_high = frame.po_phase_high
+        board_msg.defaults_in_effect = frame.defaults_in_effect
+        self.board_status_pub_.publish(board_msg)
+        if self.parameter_sync_ is not None:
+            self.parameter_sync_.on_status(frame, now_mono, board_restarted=restarted)
 
         # The commanded state follows the board first (adoption, withdrawal).
         self.controller_.board_frame(gripper_status, monotonic())

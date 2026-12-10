@@ -66,3 +66,22 @@ TEST(FalseLatchFault, ChangingTheParameterEndsTheFault)
   fault.Configure("flicker:xyz");
   EXPECT_EQ(fault.mode(), FalseLatchFault::Mode::kOff);
 }
+
+// A flicker fault ends once its pattern is reported; the next arm cycle may fire it again.
+TEST(FalseLatchFault, FlickerEndsAfterItsPattern)
+{
+  FalseLatchFault fault;
+  fault.Configure("flicker:10");
+  EXPECT_TRUE(fault.OnFrame(true));
+  EXPECT_FALSE(fault.PatternDone());
+  EXPECT_FALSE(fault.OnFrame(false));
+  EXPECT_FALSE(fault.PatternDone());
+  EXPECT_FALSE(fault.OnFrame(false));
+  EXPECT_TRUE(fault.PatternDone());
+  fault.End();
+  EXPECT_FALSE(fault.active());
+  EXPECT_FALSE(fault.SuppressRearm());
+  EXPECT_FALSE(fault.OnFrame(true));  // consumed in this arm cycle
+  fault.OnCloseRequested();
+  EXPECT_TRUE(fault.OnFrame(true));
+}

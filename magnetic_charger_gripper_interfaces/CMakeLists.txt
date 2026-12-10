@@ -6,6 +6,8 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 
 set(msgs
+  msg/BoardLinkStatus.msg
+  msg/BoardStatus.msg
   msg/ChargerOperatingMode.msg
   msg/ChargerStatus.msg
   msg/GripperCommandState.msg

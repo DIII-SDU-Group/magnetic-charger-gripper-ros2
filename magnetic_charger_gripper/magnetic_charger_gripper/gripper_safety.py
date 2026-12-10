@@ -257,6 +257,9 @@ class GripperController:
         self.cable_latch_in_flight = False
         # The commanded OPEN is the operator's override: never withdrawn.
         self.open_override = False
+        # Why the link cannot be used although bytes arrive (a board of
+        # another protocol version); set by the driver.
+        self.link_problem: Optional[str] = None
         self.dirty = True
 
     # ------------------------------------------------------------------ link
@@ -482,6 +485,8 @@ class GripperController:
         self._error(f"Charger/gripper: {reason}. Commanding CLOSE.")
 
     def _not_ready_reason(self) -> str:
+        if self.link_problem:
+            return self.link_problem
         if not self.link_up:
             return "the charger/gripper link is down"
         return "no status frame from the board since the link (re)opened"

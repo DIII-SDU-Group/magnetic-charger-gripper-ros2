@@ -23,8 +23,10 @@ namespace magnetic_charger_gripper_sim {
  *   whose latch reports do not mean the conductor carries the aircraft (the
  *   stack's own hold check must catch it).
  *
- * The fault lasts until the next CLOSE request on the gripper command service
- * (a new arm cycle) or an OPEN, and the Gazebo latch is not re-armed meanwhile.
+ * A "flicker" fault ends when its pattern has been reported (PatternDone);
+ * "held" lasts until an OPEN. The Gazebo latch is not re-armed while the fault
+ * is active; the next CLOSE after it re-arms it and starts a new arm cycle, in
+ * which the fault fires again.
  */
 class FalseLatchFault
 {
@@ -90,6 +92,12 @@ public:
     if (mode_ == Mode::kHeld) return true;
     return frame_ < pattern_.size() && pattern_[frame_] == '1';
   }
+
+  /** A flicker pattern has been reported completely (after OnFrame). */
+  bool PatternDone() const {return active_ && mode_ == Mode::kFlicker && frame_ >= pattern_.size();}
+
+  /** The fault ends (its pattern is done): the board reports the latch again. */
+  void End() {active_ = false;}
 
   /** The charger reports CHARGING in this frame (only a "held" fault fakes it). */
   bool ReportCharging() const { return active_ && mode_ == Mode::kHeld; }
