@@ -34,6 +34,7 @@ from magnetic_charger_gripper_interfaces.srv import GripperBenchOpen, GripperCom
 from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
 
 NODE = "/payload/charger_gripper/charger_gripper"
+LEASE_S = 20.0  # Fast DDS's default participant lease: how long a killed node's entries can stay
 
 
 class FakeLatch:
@@ -151,7 +152,8 @@ class Harness:
                 if result is not None and result.current_state.label == "unconfigured":
                     break
         else:
-            raise AssertionError("the simulated node did not come up")
+            raise AssertionError(f"the simulated node did not come up (process exit code {self.process.poll()}):\n"
+                                 + "".join(self.output[-40:]))
         self.node.destroy_client(get_state)
 
     def call(self, client, request, timeout=10.0, required=True):
@@ -188,6 +190,19 @@ class Harness:
             self.process.send_signal(sig)
             self.process.wait(timeout=10.0)
         time.sleep(0.5)
+        # A killed process never says goodbye: its node and services stay in the
+        # graph until its DDS participant's lease ends (19.8 s measured with
+        # Fast DDS). A restart meanwhile meets the dead get_state server beside
+        # the new one, and reaching the new node then took 1-5 s, and under
+        # load past start()'s 20 s, so the next start waits until it is gone.
+        deadline = time.monotonic() + LEASE_S + 10.0
+        while time.monotonic() < deadline and self._node_in_graph():
+            time.sleep(0.2)
+        assert not self._node_in_graph(), f"{NODE} still in the graph {LEASE_S + 10.0:.0f} s after it ended"
+
+    def _node_in_graph(self):
+        return any(f"{namespace.rstrip('/')}/{name}" == NODE
+                   for name, namespace in self.node.get_node_names_and_namespaces())
 
 
 def test_restarts_on_the_cable_never_command_open_and_open_needs_flight(env):
