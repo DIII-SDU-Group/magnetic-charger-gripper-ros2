@@ -45,7 +45,8 @@ from rclpy.qos import (
     QoSReliabilityPolicy,
     qos_profile_sensor_data,
 )
-from rclpy.duration import Duration
+from rclpy.clock import Clock, ClockType
+from rclpy.time import Time
 
 from std_msgs.msg import Float32
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
@@ -161,6 +162,12 @@ class ChargerGripperNode(Node):
         # once per value; the link's counters are on link_status.
         self._warned_values: set[tuple[str, int]] = set()
 
+        # The link's timers (reading the board, reconnecting, resending the
+        # command, the periodic state) run on a steady clock, like the rest of
+        # the link logic (monotonic()): with use_sim_time the node's ROS clock
+        # stands still until /clock is published, while the board keeps
+        # sending, and the silence check would then reopen the port.
+        self.link_clock_ = Clock(clock_type=ClockType.STEADY_TIME)
 
         log_level = os.environ.get('CHARGER_GRIPPER_LOG_LEVEL')
 
@@ -448,7 +455,7 @@ class ChargerGripperNode(Node):
                 # A missing port fails the activation (entity degraded) as before.
                 self._open_serial()
                 self.serial_reconnect_timer_ = self.create_timer(
-                    SERIAL_RECONNECT_PERIOD_S, self._serial_reconnect_callback)
+                    SERIAL_RECONNECT_PERIOD_S, self._serial_reconnect_callback, clock=self.link_clock_)
 
             if self.gripper_command_interface_ == "gpio":
                 # Only GPIO-wired aircraft need the pigpio daemon client. The
@@ -467,15 +474,17 @@ class ChargerGripperNode(Node):
             self.get_logger().info("ChargerGripperNode.on_activate(): Starting gripper command timer.")
             self.serial_gripper_cmd_timer_ = self.create_timer(
                 timer_period_sec=self.gripper_command_serial_period_ms_ / 1000.0,
-                callback=self.send_serial_gripper_cmd_callback
+                callback=self.send_serial_gripper_cmd_callback,
+                clock=self.link_clock_,
             )
 
             self.status_timer_ = self.create_timer(
                 self.status_timer_period_ms_ / 1000,
-                self.status_timer_callback
+                self.status_timer_callback,
+                clock=self.link_clock_,
             )
             self.commanded_state_timer_ = self.create_timer(
-                COMMANDED_STATE_PERIOD_S, self._periodic_state_callback)
+                COMMANDED_STATE_PERIOD_S, self._periodic_state_callback, clock=self.link_clock_)
 
             self.gripper_command_srv_ = self.create_service(
                 GripperCommand,
@@ -987,8 +996,10 @@ class ChargerGripperNode(Node):
             msg.stamp = now.to_msg()
             msg.command = state.command
             if state.last_command_time is not None:
-                msg.last_command_time = (
-                    now - Duration(seconds=max(0.0, now_mono - state.last_command_time))).to_msg()
+                # Not before 0: with use_sim_time the ROS clock is 0 until /clock arrives.
+                age_ns = int(max(0.0, now_mono - state.last_command_time) * 1e9)
+                msg.last_command_time = Time(
+                    nanoseconds=max(0, now.nanoseconds - age_ns), clock_type=now.clock_type).to_msg()
             msg.board_status = state.board_status
             msg.board_frame_age_s = float(state.board_frame_age_s)
             msg.last_refusal_reason = state.last_refusal_reason
