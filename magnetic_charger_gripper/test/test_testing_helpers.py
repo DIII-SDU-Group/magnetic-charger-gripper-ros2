@@ -23,7 +23,8 @@ def _alive(pid: int) -> bool:
     # A zombie is gone for every purpose here.
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # The process went away between the signal and the read (reaped).
         return False
 
 
