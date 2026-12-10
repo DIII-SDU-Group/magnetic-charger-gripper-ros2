@@ -32,6 +32,9 @@ class FakeBoard:
         self.battery_voltage_raw = 0x0900  # 1/100 V
         self.charging_power_raw = 0  # 1/10 W
         self.period_s = period_s
+        # Called with each byte the driver writes, from the reader thread, as
+        # it arrives (for tests that react to a command at once).
+        self.on_received = None
         self.closed = False
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -55,6 +58,9 @@ class FakeBoard:
                     now = time.monotonic()
                     with self._lock:
                         self.received.extend((now, byte) for byte in data)
+                    if self.on_received is not None:
+                        for byte in data:
+                            self.on_received(byte)
             except OSError:
                 pass  # the driver has not opened the slave yet (EIO)
             if self.gripper_status is not None and time.monotonic() >= next_frame:

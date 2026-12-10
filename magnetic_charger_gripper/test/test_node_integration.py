@@ -378,8 +378,17 @@ def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
     h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
     h.px4 = "flying"
     time.sleep(0.5)
+
+    # The push fails the moment the OPEN reaches the board: disarmed, the
+    # board still CLOSED. (Switching only after the service response arrived
+    # let the node's 500 ms resend go out while PX4 correctly still reported
+    # flight whenever the response took longer than a command period: a third
+    # OPEN byte, 2026-12-10.)
+    def land_on_open(byte):
+        if byte == OPEN_BYTE:
+            h.px4 = "ground"
+    h.board.on_received = land_on_open
     assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == 0
-    h.px4 = "ground"  # the push failed: disarmed, the board still CLOSED
     state = h.wait_commanded(lambda s: "withdrawn" in s.last_refusal_reason)
     assert state.command == GripperCommandState.COMMAND_CLOSE
     mark = time.monotonic()
