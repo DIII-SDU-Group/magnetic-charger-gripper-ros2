@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>magnetic_charger_gripper_sim</name>
+  <version>1.0.0</version>
+  <description>
+    Simulated magnetic charger/gripper board for Gazebo and PX4 SITL: the
+    driver's topics and services with the same OPEN gate, a charging model
+    that feeds PX4's simulated battery, a false-latch fault for qualification,
+    and a pluginlib bench interlock hook.
+  </description>
+  <maintainer email="ffn@sdu.dk">ffn</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>std_msgs</depend>
+  <depend>px4_msgs</depend>
+  <depend>pluginlib</depend>
+  <depend>magnetic_charger_gripper_interfaces</depend>
+  <depend>gz_transport_vendor</depend>
+  <depend>gz_msgs_vendor</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>domain_coordinator</test_depend>
+  <test_depend>lifecycle_msgs</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

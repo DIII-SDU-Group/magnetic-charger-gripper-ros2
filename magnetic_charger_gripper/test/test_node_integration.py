@@ -1,0 +1,545 @@
+"""The driver node against a fake board on a pseudo-terminal.
+
+Launches scripts/charger_gripper_node.py as a process (SIMULATION=false,
+serial interface with status feedback), drives it through ROS lifecycle
+transitions, process kills and respawns (as a supervisor's respawn recovery
+configures and activates a respawned node), fakes PX4's uXRCE-DDS topics and
+a bench interlock (topic_bench_interlock.py), and asserts on every byte the
+node writes to the board.
+
+Board protocol (PROTOCOL.md): status frame of 9 bytes
+FA | battery(2) | power(2) | charger status | operating mode | gripper | FC
+at 1 Hz; command bytes 0x00 OPEN and 0x01 CLOSE.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+rclpy = pytest.importorskip("rclpy")
+
+from lifecycle_msgs.srv import ChangeState, GetState  # noqa: E402
+from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.qos import (  # noqa: E402
+    QoSDurabilityPolicy,
+    QoSHistoryPolicy,
+    QoSProfile,
+    QoSReliabilityPolicy,
+    qos_profile_sensor_data,
+)
+
+from magnetic_charger_gripper_interfaces.msg import GripperCommandState  # noqa: E402
+from magnetic_charger_gripper_interfaces.srv import GripperBenchOpen, GripperCommand  # noqa: E402
+from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
+from std_msgs.msg import String  # noqa: E402
+
+PACKAGE = Path(__file__).resolve().parents[1]
+TEST_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PACKAGE))
+from magnetic_charger_gripper.testing import FakeBoard  # noqa: E402
+
+NODE_SCRIPT = PACKAGE / "scripts/charger_gripper_node.py"
+INTERLOCK = "topic_bench_interlock:TopicBenchInterlock"
+NODE = "/payload/charger_gripper/charger_gripper"
+OPEN_BYTE, CLOSE_BYTE = 0x00, 0x01
+CONFIGURE, CLEANUP, ACTIVATE, DEACTIVATE, ACTIVE_SHUTDOWN = 1, 2, 3, 4, 7
+GRIPPER_OPEN, GRIPPER_CLOSED = 0, 1
+
+
+class Harness:
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.link = tmp / "charger-gripper"
+        self.board = FakeBoard()
+        self.link.symlink_to(self.board.slave_path)
+        self.boards = [self.board]
+        self.process: subprocess.Popen | None = None
+        self.logs: list[Path] = []
+        self.node = rclpy.create_node("charger_gripper_integration_test")
+        self.executor = MultiThreadedExecutor()
+        self.executor.add_node(self.node)
+        self.spinner = threading.Thread(target=self.executor.spin, daemon=True)
+        self.spinner.start()
+        self.change_state = self.node.create_client(ChangeState, f"{NODE}/change_state")
+        self.gripper = self.node.create_client(GripperCommand, "/payload/charger_gripper/gripper_command")
+        self.bench = self.node.create_client(GripperBenchOpen, "/payload/charger_gripper/bench_open")
+        latched = QoSProfile(reliability=QoSReliabilityPolicy.RELIABLE,
+                             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                             history=QoSHistoryPolicy.KEEP_LAST, depth=1)
+        self.commanded: list[GripperCommandState] = []
+        self.node.create_subscription(GripperCommandState, "/payload/charger_gripper/gripper_commanded",
+                                      self.commanded.append, latched)
+        self.status_pub = self.node.create_publisher(VehicleStatus, "/fmu/out/vehicle_status_v1", qos_profile_sensor_data)
+        self.land_pub = self.node.create_publisher(VehicleLandDetected, "/fmu/out/vehicle_land_detected", qos_profile_sensor_data)
+        self.setpoint_pub = self.node.create_publisher(
+            VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint", qos_profile_sensor_data)
+        self.interlock_pub = self.node.create_publisher(String, "/test/bench_interlock", latched)
+        self.px4 = "ground"
+        self.interlock = INTERLOCK
+        self.node.create_timer(0.05, self._publish_px4)
+        self.set_interlock_reason("")
+
+    # ------------------------------------------------------------ fakes
+    def _publish_px4(self):
+        status = VehicleStatus()
+        land = VehicleLandDetected()
+        setpoint = VehicleLocalPositionSetpoint()
+        if self.px4 == "flying":
+            status.arming_state = 2
+            setpoint.thrust = [0.0, 0.0, -0.8]
+            setpoint.acceleration = [0.0, 0.0, -0.5]  # a push: 0.5 m/s^2 up
+        else:  # disarmed, landed (on the ground or hanging on the cable)
+            status.arming_state = 1
+            land.landed = land.maybe_landed = land.ground_contact = True
+            setpoint.thrust = [0.0, 0.0, -0.12]
+            setpoint.acceleration = [0.0, 0.0, 100.0]
+        self.status_pub.publish(status)
+        self.land_pub.publish(land)
+        self.setpoint_pub.publish(setpoint)
+
+    def set_interlock_reason(self, reason: str):
+        """The fake integrator's reason to refuse a bench OPEN ("" allows)."""
+        self.interlock_pub.publish(String(data=reason))
+
+    # ---------------------------------------------------------- process
+    def start_node(self):
+        env = dict(os.environ)
+        env["SIMULATION"] = "false"
+        env["PYTHONPATH"] = os.pathsep.join([str(PACKAGE), str(TEST_DIR), env.get("PYTHONPATH", "")])
+        env["PYTHONUNBUFFERED"] = "1"
+        params = {
+            "gripper_command_only": "false",
+            "gripper_command_interface": "serial",
+            "gripper_open_command": "0",
+            "gripper_close_command": "1",
+            "charger_gripper_serial_port": str(self.link),
+            "charger_gripper_serial_baudrate": "115200",
+            "charger_gripper_serial_timeout": "0.1",
+            "gripper_command_serial_period_ms": "500",
+            "status_timer_period_ms": "10",
+            "status_message_first_byte": "250",
+            "status_message_last_byte": "252",
+            "status_message_length": "9",
+            "status_message_battery_voltage_start_index": "1",
+            "status_message_battery_voltage_length": "2",
+            "status_message_charging_power_start_index": "3",
+            "status_message_charging_power_length": "2",
+            "status_message_charger_status_index": "5",
+            "status_message_charger_operating_mode_index": "6",
+            "status_message_gripper_status_index": "7",
+            "battery_voltage_avg_filter_size": "10",
+            "charging_power_avg_filter_size": "10",
+        }
+        args = [sys.executable, str(NODE_SCRIPT), "--ros-args"]
+        for name, value in params.items():
+            args += ["-p", f"/payload/charger_gripper/{name}:={value}"]
+        if self.interlock:  # rcl refuses an empty "-p name:=" value; the default is ""
+            args += ["-p", f"bench_interlock:={self.interlock}"]
+        log = self.tmp / f"node_{len(self.logs)}.log"
+        self.logs.append(log)
+        self.process = subprocess.Popen(args, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT)
+        # Fresh clients: a client may still be matched with a killed process.
+        for client in (self.change_state, self.gripper, self.bench):
+            self.node.destroy_client(client)
+        self.change_state = self.node.create_client(ChangeState, f"{NODE}/change_state")
+        self.gripper = self.node.create_client(GripperCommand, "/payload/charger_gripper/gripper_command")
+        self.bench = self.node.create_client(GripperBenchOpen, "/payload/charger_gripper/bench_open")
+        get_state = self.node.create_client(GetState, f"{NODE}/get_state")
+        deadline = time.monotonic() + 30.0
+        answered = False
+        while not answered and time.monotonic() < deadline:
+            if get_state.wait_for_service(timeout_sec=1.0):
+                future = get_state.call_async(GetState.Request())
+                until = time.monotonic() + 1.0
+                while not future.done() and time.monotonic() < until:
+                    time.sleep(0.02)
+                answered = future.done() and future.result().current_state.label == "unconfigured"
+        self.node.destroy_client(get_state)
+        assert answered, self.log_text()
+        assert self.change_state.wait_for_service(timeout_sec=20.0), self.log_text()
+
+    def transition(self, transition_id: int, *, expect: bool = True):
+        request = ChangeState.Request()
+        request.transition.id = transition_id
+        future = self.change_state.call_async(request)
+        deadline = time.monotonic() + 15.0
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert future.done(), f"transition {transition_id} timed out\n{self.log_text()}"
+        assert future.result().success is expect, f"transition {transition_id}\n{self.log_text()}"
+
+    def kill_node(self, sig=signal.SIGKILL):
+        self.process.send_signal(sig)
+        self.process.wait(timeout=10.0)
+        # Let the old service go away before the respawn.
+        time.sleep(0.5)
+
+    def log_text(self) -> str:
+        return "\n".join(path.read_text(errors="replace")[-4000:] for path in self.logs if path.exists())
+
+    def call(self, client, request, timeout=10.0):
+        assert client.wait_for_service(timeout_sec=10.0)
+        future = client.call_async(request)
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert future.done()
+        return future.result()
+
+    def gripper_command(self, command: int, *, operator_override: bool = False):
+        request = GripperCommand.Request()
+        request.gripper_command = command
+        if operator_override:  # an operator's explicit Open and Close
+            request.operator_override = True
+        return self.call(self.gripper, request)
+
+    def bench_open(self, confirmation=GripperBenchOpen.Request.CONFIRMATION):
+        request = GripperBenchOpen.Request()
+        request.confirmation = confirmation
+        request.requested_by = "test@integration"
+        return self.call(self.bench, request)
+
+    def wait_commanded(self, predicate, timeout=6.0) -> GripperCommandState:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.commanded and predicate(self.commanded[-1]):
+                return self.commanded[-1]
+            time.sleep(0.05)
+        last = self.commanded[-1] if self.commanded else None
+        raise AssertionError(f"commanded state not reached; last {last}\n{self.log_text()}")
+
+    def all_bytes(self) -> list[int]:
+        return [byte for board in self.boards for byte in board.bytes_since(0.0)]
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=10.0)
+        self.executor.shutdown()
+        self.node.destroy_node()
+        for board in self.boards:
+            board.close()
+
+
+@pytest.fixture(scope="module")
+def ros():
+    # The session's own ROS domain (conftest.py).
+    rclpy.init()
+    yield
+    rclpy.shutdown()
+
+
+@pytest.fixture
+def harness(ros):
+    with tempfile.TemporaryDirectory() as tmp:
+        h = Harness(Path(tmp))
+        try:
+            yield h
+        finally:
+            h.close()
+
+
+def activate(h: Harness):
+    h.transition(CONFIGURE)
+    h.transition(ACTIVATE)
+
+
+def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
+    h = harness
+    h.px4 = "ground"  # disarmed and landed: hanging on the cable
+    h.set_interlock_reason("the state estimate puts the aircraft on the cable")
+    h.start_node()
+    activate(h)
+    time.sleep(1.5)
+    assert h.board.bytes_since() == [], "wrote before the board's first frame"
+
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(2.0)
+    assert h.board.bytes_since() and set(h.board.bytes_since()) == {CLOSE_BYTE}
+    assert "adopted the board's state as the commanded state: close" in h.log_text()
+
+    # deactivate: nothing more is written
+    h.transition(DEACTIVATE)
+    mark = time.monotonic()
+    time.sleep(1.5)
+    assert h.board.bytes_since(mark) == []
+    # activate again: only CLOSE, after a fresh frame
+    h.transition(ACTIVATE)
+    time.sleep(2.5)
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+
+    # deactivate, cleanup, configure, activate (a parameter cold restart)
+    h.transition(DEACTIVATE)
+    h.transition(CLEANUP)
+    mark = time.monotonic()
+    time.sleep(1.0)
+    assert h.board.bytes_since(mark) == []
+    activate(h)
+    time.sleep(2.5)
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+
+    # a crash (SIGKILL) and a respawn configured and activated as Supervision does
+    for sig in (signal.SIGKILL, signal.SIGTERM, signal.SIGINT):
+        h.kill_node(sig)
+        mark = time.monotonic()
+        h.start_node()
+        activate(h)
+        h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE)
+        time.sleep(1.5)
+        assert set(h.board.bytes_since(mark)) <= {CLOSE_BYTE}
+
+    # an OPEN request while hanging disarmed is refused
+    response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert "CLOSED" in response.message and "disarmed" in response.message
+    state = h.wait_commanded(lambda s: "OPEN refused" in s.last_refusal_reason)
+    assert state.command == GripperCommandState.COMMAND_CLOSE
+
+    # the bench override is refused while the integrator's interlock says on the cable
+    response = h.bench_open()
+    assert response.response == GripperBenchOpen.Response.RESPONSE_REFUSED
+    assert "on the cable" in response.message
+
+    # the shutdown transition writes nothing either
+    mark = time.monotonic()
+    h.transition(ACTIVE_SHUTDOWN)
+    h.process.wait(timeout=10.0)
+    time.sleep(1.0)
+    assert h.board.bytes_since(mark) == [] or set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert OPEN_BYTE not in h.all_bytes(), h.log_text()
+
+
+def test_open_gate_through_the_service(harness):
+    h = harness
+    h.px4 = "ground"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+
+    # PX4's 50-100 Hz thrust setpoint is not subscribed while nothing needs it.
+    setpoint_topic = "/fmu/out/vehicle_local_position_setpoint"
+    assert h.node.count_subscribers(setpoint_topic) == 0
+
+    refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    time.sleep(1.0)
+    assert OPEN_BYTE not in h.all_bytes()
+
+    # Leave Cable: armed, pushing, PX4 airborne: OPEN accepted and written.
+    h.px4 = "flying"
+    time.sleep(0.5)
+    mark = time.monotonic()
+    accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    time.sleep(0.3)
+    assert h.board.bytes_since(mark)[:1] == [OPEN_BYTE]
+    # While the board has not confirmed OPEN, the node follows PX4's thrust.
+    assert h.node.count_subscribers(setpoint_topic) >= 1
+    h.board.gripper_status = GRIPPER_OPEN
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
+    # Confirmed: the subscription goes away after its linger time.
+    deadline = time.monotonic() + 10.0
+    while h.node.count_subscribers(setpoint_topic) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert h.node.count_subscribers(setpoint_topic) == 0
+
+    # CLOSE (arm) is always accepted.
+    mark = time.monotonic()
+    closed = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    time.sleep(1.2)
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_OPEN)
+
+    # On the ground with the board reporting OPEN, OPEN (disarm the magnet) is allowed.
+    h.px4 = "ground"
+    time.sleep(0.5)
+    again = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert again.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+
+
+def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
+    h = harness
+    h.px4 = "ground"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    h.px4 = "flying"
+    time.sleep(0.5)
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == 0
+    h.px4 = "ground"  # the push failed: disarmed, the board still CLOSED
+    state = h.wait_commanded(lambda s: "withdrawn" in s.last_refusal_reason)
+    assert state.command == GripperCommandState.COMMAND_CLOSE
+    mark = time.monotonic()
+    time.sleep(2.0)
+    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert h.all_bytes().count(OPEN_BYTE) <= 2  # the accepted write (and at most one resend in flight)
+
+
+def test_bench_override(harness):
+    h = harness
+    h.px4 = "ground"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED  # a test conductor latched by hand
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+
+    assert h.bench_open("yes").response == GripperBenchOpen.Response.RESPONSE_REFUSED
+    h.set_interlock_reason("the cable mission mode cable_charging is active")
+    time.sleep(0.5)
+    refused = h.bench_open()
+    assert refused.response == GripperBenchOpen.Response.RESPONSE_REFUSED and "cable_charging" in refused.message
+    assert refused.message.startswith("bench OPEN refused: ")
+    h.set_interlock_reason("the state estimate puts the aircraft on the cable")
+    time.sleep(0.5)
+    refused = h.bench_open()
+    assert refused.response == GripperBenchOpen.Response.RESPONSE_REFUSED and "on the cable" in refused.message
+    assert OPEN_BYTE not in h.all_bytes()
+
+    h.set_interlock_reason("")
+    time.sleep(0.5)
+    mark = time.monotonic()
+    accepted = h.bench_open()
+    assert accepted.response == GripperBenchOpen.Response.RESPONSE_SUCCESS, accepted.message
+    time.sleep(0.3)
+    assert h.board.bytes_since(mark)[:1] == [OPEN_BYTE]
+    h.board.gripper_status = GRIPPER_OPEN
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
+    assert "BENCH OVERRIDE" in h.log_text()
+
+
+def test_serial_loss_and_reconnect(harness):
+    h = harness
+    h.px4 = "ground"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+    assert set(h.board.bytes_since()) == {CLOSE_BYTE}
+
+    # The adapter disappears and comes back as a new device behind the same link.
+    h.board.close()
+    replacement = FakeBoard()
+    h.boards.append(replacement)
+    h.link.unlink()
+    h.link.symlink_to(replacement.slave_path)
+    time.sleep(8.0)  # write error or silence -> reopen; no frame yet
+    assert replacement.bytes_since() == [], "wrote to the reopened port before a frame"
+    assert h.process.poll() is None, h.log_text()
+    replacement.gripper_status = GRIPPER_CLOSED
+    time.sleep(2.5)
+    assert replacement.bytes_since() and set(replacement.bytes_since()) == {CLOSE_BYTE}
+    assert OPEN_BYTE not in h.all_bytes()
+    log = h.log_text()
+    assert "link lost" in log and "serial port reopened" in log, log
+
+
+def test_the_guis_operator_override_opens_on_the_cable_and_is_not_withdrawn(harness):
+    h = harness
+    h.px4 = "ground"  # disarmed and landed: hanging on the cable
+    h.set_interlock_reason("the cable mission mode cable_charging is active")
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+
+    # Without the override (automated callers): refused.
+    refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert OPEN_BYTE not in h.all_bytes()
+
+    # The operator's Open: accepted and written, with a WARN naming what it overrode.
+    mark = time.monotonic()
+    accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN, operator_override=True)
+    after = time.monotonic()
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    assert "operator override" in accepted.message and "CLOSED (latched)" in accepted.message
+    assert "disarmed" in accepted.message
+    time.sleep(0.3)
+    assert OPEN_BYTE in h.board.bytes_since(mark)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN)
+    log = h.log_text()
+    assert "OPERATOR OVERRIDE" in log and "the board reports the gripper CLOSED (latched)" in log, log
+    # The board keeps reporting CLOSED and PX4 disarmed: the OPEN is resent, never withdrawn.
+    time.sleep(4.0)
+    assert set(h.board.bytes_since(after)) == {OPEN_BYTE}
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
+    assert "withdrawn" not in h.commanded[-1].last_refusal_reason
+    assert "withdrawn" not in h.log_text()
+    # Nothing follows PX4's thrust for it: the setpoint subscription the
+    # refused (gated) OPEN took goes away after its linger time.
+    deadline = time.monotonic() + 10.0
+    while h.node.count_subscribers("/fmu/out/vehicle_local_position_setpoint") and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert h.node.count_subscribers("/fmu/out/vehicle_local_position_setpoint") == 0
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
+
+    # An automated (or the operator's) CLOSE ends it.
+    closed = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    after = time.monotonic()
+    assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    time.sleep(1.2)
+    assert set(h.board.bytes_since(after)) == {CLOSE_BYTE}
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE)
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == \
+        GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+
+
+def test_a_restart_after_an_operator_open_adopts_the_board_and_never_writes_open(harness):
+    h = harness
+    h.px4 = "ground"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN, operator_override=True) \
+        .gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    # The board did not release (still CLOSED); the node is restarted.
+    h.kill_node(signal.SIGKILL)
+    mark = time.monotonic()
+    h.start_node()
+    activate(h)
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(2.0)
+    assert h.board.bytes_since(mark) and set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert "adopted the board's state as the commanded state: close" in h.log_text()
+
+
+def test_without_an_interlock_the_bench_override_needs_only_px4_and_the_latch_history(harness):
+    h = harness
+    h.px4 = "ground"
+    h.interlock = ""
+    h.set_interlock_reason("ignored: no interlock is configured")
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+    accepted = h.bench_open()
+    assert accepted.response == GripperBenchOpen.Response.RESPONSE_SUCCESS, accepted.message
+
+
+def test_an_interlock_that_cannot_be_loaded_fails_the_configure_transition(harness):
+    h = harness
+    h.interlock = "no_such_module_anywhere:Interlock"
+    h.start_node()
+    h.transition(CONFIGURE, expect=False)
+    assert "cannot load the bench interlock" in h.log_text()
+    # The port was never opened: nothing reached the (silent) board.
+    time.sleep(1.0)
+    assert h.board.bytes_since() == []

@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>magnetic_charger_gripper</name>
+  <version>1.0.0</version>
+  <description>
+    ROS 2 lifecycle driver of the magnetic charger/gripper board: the serial
+    protocol, the board's status topics, and the gripper command service with
+    its OPEN gate (PX4 flight state) and bench override.
+  </description>
+  <maintainer email="ffn@sdu.dk">ffn</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>px4_msgs</exec_depend>
+  <exec_depend>magnetic_charger_gripper_interfaces</exec_depend>
+  <exec_depend>python3-serial</exec_depend>
+
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>domain_coordinator</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

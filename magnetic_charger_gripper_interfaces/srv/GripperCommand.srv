@@ -1,0 +1,31 @@
+# A gripper command to the driver (<namespace>/gripper_command).
+# CLOSE (arm) is always accepted. OPEN passes the driver's OPEN gate: the
+# board reports OPEN already, or PX4 reports the aircraft armed and airborne
+# with upward thrust (see the driver's README).
+
+uint8 GRIPPER_COMMAND_OPEN = 0
+uint8 GRIPPER_COMMAND_CLOSE = 1
+
+uint8 gripper_command
+# The operator's override, for an operator's explicit Open or Close only
+# (never an automated caller): the driver skips its OPEN gate and sends the
+# command whatever PX4's or the board's state, logs a WARN naming the state
+# it overrode, and keeps an overridden OPEN until a CLOSE.
+bool operator_override
+
+---
+
+uint8 GRIPPER_COMMAND_RESPONSE_SUCCESS = 0
+uint8 GRIPPER_COMMAND_RESPONSE_INVALID_COMMAND = 1
+uint8 GRIPPER_COMMAND_RESPONSE_ERROR = 2
+uint8 GRIPPER_COMMAND_RESPONSE_TIMEOUT = 3
+# OPEN refused by the driver's safety gate: the board does not report OPEN
+# and PX4 does not report the aircraft armed and airborne with upward
+# thrust. message says which condition failed. CLOSE, and an OPEN with
+# operator_override, are never refused.
+uint8 GRIPPER_COMMAND_RESPONSE_REFUSED = 4
+
+uint8 gripper_command_response
+# Why the command was refused or failed; empty on success, except that an
+# operator override names the state it overrode.
+string message

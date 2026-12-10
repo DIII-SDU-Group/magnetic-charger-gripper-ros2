@@ -1,0 +1,23 @@
+# Bench override for the driver's OPEN gate (<namespace>/bench_open): open the
+# gripper while the aircraft is disarmed on the ground (a bench test with a
+# test conductor latched). Meant for an interactive, confirmed operator tool
+# only. Single use: one call, one OPEN. The driver refuses it while PX4
+# reports the aircraft armed or not landed, after a latch while armed (a cable
+# landing) until a ground disarm with the gripper OPEN, and whenever the
+# configured bench interlock reports a problem.
+
+string CONFIRMATION="BENCH OPEN: the aircraft is disarmed on the ground"
+
+# Must equal CONFIRMATION.
+string confirmation
+# Who confirmed it (user@host), for the log.
+string requested_by
+
+---
+
+uint8 RESPONSE_SUCCESS = 0
+uint8 RESPONSE_ERROR = 2
+uint8 RESPONSE_REFUSED = 4
+
+uint8 response
+string message
