@@ -89,14 +89,22 @@ ARMING_STATE_ARMED = 2  # px4_msgs VehicleStatus.ARMING_STATE_ARMED
 COMMAND_NAMES = {COMMAND_UNKNOWN: "unknown", COMMAND_OPEN: "open", COMMAND_CLOSE: "close"}
 
 
-def _age(now: float, then: Optional[float]) -> Optional[float]:
-    return None if then is None else max(0.0, now - then)
+def _age(now: Optional[float], then: Optional[float]) -> Optional[float]:
+    return None if then is None or now is None else max(0.0, now - then)
 
 
 class Px4State:
-    """The PX4 samples the OPEN gate reads, with their receive times."""
+    """The PX4 samples the OPEN gate reads, with their receive times.
 
-    def __init__(self) -> None:
+    ``clock``: the vehicle's time in seconds, on which the samples are stamped
+    and their ages measured; None while it is not known (use_sim_time before
+    /clock arrives: every sample then counts as missing). The node passes its
+    ROS clock under use_sim_time (the simulated vehicle's time, so the ages
+    stretch when the simulation runs slower than real time) and the monotonic
+    clock otherwise. Without one, the ``now`` arguments are used."""
+
+    def __init__(self, clock: Optional[Callable[[], Optional[float]]] = None) -> None:
+        self._clock = clock
         self.arming_state: Optional[int] = None
         self.status_time: Optional[float] = None
         self.landed = self.maybe_landed = self.ground_contact = self.freefall = None
@@ -105,9 +113,12 @@ class Px4State:
         self.acceleration_up: Optional[float] = None
         self.setpoint_time: Optional[float] = None
 
+    def _now(self, now: Optional[float]) -> Optional[float]:
+        return self._clock() if self._clock is not None else now
+
     def on_vehicle_status(self, arming_state: int, now: float) -> None:
         self.arming_state = int(arming_state)
-        self.status_time = now
+        self.status_time = self._now(now)
 
     def on_land_detected(self, landed: bool, maybe_landed: bool, ground_contact: bool,
                          freefall: bool, now: float) -> None:
@@ -115,17 +126,20 @@ class Px4State:
         self.maybe_landed = bool(maybe_landed)
         self.ground_contact = bool(ground_contact)
         self.freefall = bool(freefall)
-        self.land_time = now
+        self.land_time = self._now(now)
 
     def on_position_setpoint(self, thrust_z: float, acceleration_z: float, now: float) -> None:
         # NED: up is negative z.
         self.thrust_up = -float(thrust_z)
         self.acceleration_up = -float(acceleration_z)
-        self.setpoint_time = now
+        self.setpoint_time = self._now(now)
+
+    def setpoint_age(self, now: Optional[float] = None) -> Optional[float]:
+        return _age(self._now(now), self.setpoint_time)
 
     def armed(self, now: float) -> Optional[bool]:
         """Armed per a fresh vehicle status; None when unknown or stale."""
-        age = _age(now, self.status_time)
+        age = _age(self._now(now), self.status_time)
         if age is None or age > PX4_STATUS_MAX_AGE_S:
             return None
         return self.arming_state == ARMING_STATE_ARMED
@@ -148,6 +162,7 @@ class Px4State:
 
     def flight_with_thrust_problem(self, now: float) -> Optional[str]:
         """None when PX4 reports flight with upward thrust, else why not."""
+        now = self._now(now)
         problem = self._status_problem(now)
         if problem:
             return problem
@@ -185,6 +200,7 @@ class Px4State:
 
     def disarmed_and_landed_problem(self, now: float) -> Optional[str]:
         """None when PX4 reports the aircraft disarmed and landed, else why not."""
+        now = self._now(now)
         problem = self._status_problem(now)
         if problem:
             return problem

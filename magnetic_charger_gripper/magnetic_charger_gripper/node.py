@@ -34,6 +34,8 @@ Parameters are plain ROS parameters with absolute names under
 node configures.
 """
 
+from typing import Optional
+
 import rclpy
 from rclpy.lifecycle import Node, State, TransitionCallbackReturn
 from rclpy.wait_for_message import wait_for_message
@@ -211,7 +213,8 @@ class ChargerGripperNode(Node):
         self.diagnostics_pub_ = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
 
         # The OPEN gate's inputs. PX4's uXRCE-DDS topics are best effort.
-        self.px4_ = Px4State()
+        # PX4's samples judge the (simulated) vehicle: vehicle time.
+        self.px4_ = Px4State(clock=self._vehicle_now)
         self.create_subscription(
             VehicleStatus, "/fmu/out/vehicle_status_v1",
             lambda msg: self.px4_.on_vehicle_status(msg.arming_state, monotonic()),
@@ -621,6 +624,17 @@ class ChargerGripperNode(Node):
         if self.controller_ is not None:
             self.controller_.link_closed(monotonic())
 
+    def _vehicle_now(self) -> Optional[float]:
+        """The vehicle's time in seconds for PX4 sample ages (gripper_safety.Px4State):
+        the ROS clock under use_sim_time (simulation time; None until /clock
+        arrives), else the monotonic clock as before. The board link's own
+        timing stays monotonic (real I/O)."""
+        clock = self.get_clock()
+        if clock.ros_time_is_active:
+            nanoseconds = clock.now().nanoseconds
+            return nanoseconds / 1e9 if nanoseconds > 0 else None
+        return monotonic()
+
     def _open_serial(self) -> None:
         port = serial.Serial(
             port=self.charger_gripper_serial_port_,
@@ -841,7 +855,8 @@ class ChargerGripperNode(Node):
         if self.controller_.board_fresh_status(now) == GripperStatus.GRIPPER_STATUS_OPEN:
             return
         self._update_setpoint_subscription(now, needed=True)
-        if self.px4_.setpoint_time is not None and now - self.px4_.setpoint_time <= 0.2:
+        age = self.px4_.setpoint_age()
+        if age is not None and age <= 0.2:
             return
         # The executor is busy with this request: take one sample directly.
         ok, msg = wait_for_message(

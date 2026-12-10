@@ -108,7 +108,10 @@ node configures.
 
 The link's timers (reading, reconnecting, resending, the periodic state) run
 on a steady clock, so with `use_sim_time` the link works before `/clock` is
-published.
+published. PX4's samples (the OPEN gate's vehicle status, land detector and
+thrust setpoint) judge the vehicle: under `use_sim_time` their ages are
+measured in simulation time (they count as missing until `/clock` arrives),
+so a simulation running slower than real time does not make them stale.
 
 Plus `bench_interlock` (relative name, default `""`), below. Environment:
 `CHARGER_GRIPPER_LOG_LEVEL` sets the log level; with `SIMULATION=true`,

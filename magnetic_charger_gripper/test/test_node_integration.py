@@ -42,6 +42,7 @@ from rcl_interfaces.msg import Parameter as ParameterMsg, ParameterType, Paramet
 from rcl_interfaces.srv import SetParameters  # noqa: E402
 from magnetic_charger_gripper_interfaces.srv import GripperBenchOpen, GripperCommand  # noqa: E402
 from px4_msgs.msg import VehicleLandDetected, VehicleLocalPositionSetpoint, VehicleStatus  # noqa: E402
+from rosgraph_msgs.msg import Clock  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -94,12 +95,30 @@ class Harness:
             VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint", qos_profile_sensor_data)
         self.interlock_pub = self.node.create_publisher(String, "/test/bench_interlock", latched)
         self.px4 = "ground"
+        self.px4_paused = False  # True: PX4 publishes nothing
         self.interlock = INTERLOCK
+        self.clock_pub = self.node.create_publisher(Clock, "/clock", 10)
+        self.clock_stop = threading.Event()
         self.node.create_timer(0.05, self._publish_px4)
         self.set_interlock_reason("")
 
     # ------------------------------------------------------------ fakes
+    def start_sim_clock(self, rate: float, start_s: float = 100.0):
+        """Publish /clock: simulation time advancing at rate x real time."""
+        def run():
+            origin = time.monotonic()
+            while not self.clock_stop.is_set():
+                sim = start_s + rate * (time.monotonic() - origin)
+                msg = Clock()
+                msg.clock.sec = int(sim)
+                msg.clock.nanosec = int((sim % 1.0) * 1e9)
+                self.clock_pub.publish(msg)
+                time.sleep(0.01)
+        threading.Thread(target=run, daemon=True).start()
+
     def _publish_px4(self):
+        if self.px4_paused:
+            return
         status = VehicleStatus()
         land = VehicleLandDetected()
         setpoint = VehicleLocalPositionSetpoint()
@@ -248,6 +267,7 @@ class Harness:
         if self.process is not None and self.process.poll() is None:
             self.process.kill()
             self.process.wait(timeout=10.0)
+        self.clock_stop.set()
         self.executor.shutdown()
         self.node.destroy_node()
         for board in self.boards:
@@ -459,7 +479,7 @@ def test_bench_override(harness):
 def test_with_sim_time_and_no_clock_the_link_runs_on_wall_time(harness):
     """SIM: the node runs with use_sim_time, and /clock may come up only after
     it is active. The link must not wait for it (the board does not), and the
-    silence check must not reopen the port (2026-12-10, int2)."""
+    silence check must not reopen the port (2026-12-10)."""
     h = harness
     h.node_params["use_sim_time"] = "true"
     h.board.gripper_status = GRIPPER_OPEN
@@ -476,6 +496,33 @@ def test_with_sim_time_and_no_clock_the_link_runs_on_wall_time(harness):
     assert "link lost" not in log and "reopened" not in log, log
     assert "negative time" not in log and "Error" not in log, log
     assert h.link_status[-1].link_state == BoardLinkStatus.LINK_OK
+
+
+def test_px4_sample_ages_are_measured_in_simulation_time(harness):
+    """SIM under load: the simulation (and PX4 with it) runs at 0.3 x real
+    time, so PX4's samples arrive 3 x further apart in wall time. Their ages
+    are judged in simulation time (the node's ROS clock): a sample 2.8 s old
+    in wall time is 0.84 s old in the simulation, fresh (2026-12-10:
+    "bench OPEN refused: PX4 land detector sample is 2.6 s old")."""
+    h = harness
+    h.start_sim_clock(rate=0.3)
+    h.node_params["use_sim_time"] = "true"
+    h.px4 = "ground"
+    h.board.gripper_status = GRIPPER_CLOSED  # a test conductor latched by hand
+    h.start_node()
+    activate(h)
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.0)
+    h.px4_paused = True
+    time.sleep(2.8)  # > PX4_LAND_MAX_AGE_S in wall time, 0.84 s of simulation
+    accepted = h.bench_open()
+    assert accepted.response == GripperBenchOpen.Response.RESPONSE_SUCCESS, accepted.message
+    # Stale in simulation time too: refused.
+    h.board.gripper_status = GRIPPER_CLOSED
+    time.sleep(9.0)  # 2.7 s of simulation
+    refused = h.bench_open()
+    assert refused.response == GripperBenchOpen.Response.RESPONSE_REFUSED
+    assert "s old" in refused.message, refused.message
 
 
 def test_serial_loss_and_reconnect(harness):

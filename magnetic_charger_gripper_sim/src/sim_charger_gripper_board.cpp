@@ -465,7 +465,11 @@ private:
   {
     const auto now_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
-    last_gz_state_steady_ns_.store(now_steady_ns);
+    // Gazebo's state is the simulated world's: its freshness is judged on the
+    // node's clock (simulation time under use_sim_time), so a simulation
+    // slower than real time does not make it stale.
+    last_gz_state_ros_ns_.store(this->get_clock()->now().nanoseconds());
+    gz_state_received_.store(true);
     const auto & data = msg.data();
     std_msgs::msg::String sim_state;
     sim_state.data = data;
@@ -565,12 +569,11 @@ private:
 
   bool GzStateFresh() const
   {
-    const auto last = last_gz_state_steady_ns_.load();
-    if (last <= 0) {
+    if (!gz_state_received_.load()) {
       return false;
     }
-    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto last = last_gz_state_ros_ns_.load();
+    const auto now_ns = this->get_clock()->now().nanoseconds();
     return static_cast<double>(now_ns - last) / 1e9 <= gz_state_timeout_s_;
   }
 
@@ -645,7 +648,8 @@ private:
   std::string gz_command_topic_;
   std::string gz_state_topic_;
   double gz_state_timeout_s_{1.0};
-  std::atomic<int64_t> last_gz_state_steady_ns_{0};
+  std::atomic<int64_t> last_gz_state_ros_ns_{0};
+  std::atomic<bool> gz_state_received_{false};
   gz::transport::Node gz_node_;
   gz::transport::Node::Publisher gz_command_pub_;
   std::mutex gz_command_mutex_;
