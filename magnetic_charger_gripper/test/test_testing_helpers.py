@@ -20,10 +20,12 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    # A zombie is gone for every purpose here.
+    # A zombie is gone for every purpose here. The process can be reaped between the kill(0) and
+    # the read (ESRCH, ProcessLookupError) or before the open (ENOENT); its name, in parentheses,
+    # may hold spaces, so the state is the first field after the last ")".
     try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
         return False
 
 
