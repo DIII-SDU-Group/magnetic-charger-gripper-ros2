@@ -9,11 +9,11 @@ usable on its own with any PX4-based aircraft.
 | Package | What it holds |
 |---------|---------------|
 | `magnetic_charger_gripper_interfaces` | Messages and services: `GripperStatus`, `ChargerStatus`, `ChargerOperatingMode`, `GripperCommandState`, `BoardStatus`, `BoardLinkStatus`, `GripperCommand`, `GripperBenchOpen`. |
-| `magnetic_charger_gripper` | The driver: a Python lifecycle node (`charger_gripper_node.py`), the serial protocol v2 (`protocol.py`), the board parameters (`board_parameters.py`), the OPEN gate, the bench interlock hook and a fake v2 board for tests (`testing.FakeBoard`). |
-| `magnetic_charger_gripper_sim` | A simulated board for Gazebo and PX4 SITL (`sim_charger_gripper_board`) that speaks protocol v2 on a pseudo-terminal, so the real driver runs against it unchanged. |
+| `magnetic_charger_gripper` | The driver: a Python lifecycle node (`charger_gripper_node.py`), the serial protocol 2.1 (`protocol.py`), the board parameters (`board_parameters.py`), the OPEN gate, the bench interlock hook and a fake protocol 2.1 board for tests (`testing.FakeBoard`). |
+| `magnetic_charger_gripper_sim` | A simulated board for Gazebo and PX4 SITL (`sim_charger_gripper_board`) that speaks protocol 2.1 on a pseudo-terminal, so the real driver runs against it unchanged. |
 
-The board's serial protocol (v2; the driver speaks no other) is in
-[PROTOCOL.md](PROTOCOL.md).
+The board's serial protocol (2.1, board firmware 2.1 or later; the driver
+speaks no other) is in [PROTOCOL.md](PROTOCOL.md).
 
 ## Safety rules
 
@@ -49,13 +49,17 @@ board and keeps that hold:
   operator's explicit Open or Close only) skips the gate with a WARN naming
   what it overrode; an overridden OPEN stays commanded until a CLOSE.
 - The node never commands OPEN on its own initiative.
-- **Parameter frames cannot open the gripper.** Every serial write (a command
-  byte or a whole 7-byte parameter frame) goes through one writer as one
-  `write()` call. A parameter frame whose start byte got lost would be read as
-  single command bytes, among them `0x00` (OPEN), so frames are written only
-  while the board reports the gripper OPEN; while it reports CLOSED they wait.
+- **No stray byte or parameter frame can open or close the gripper.** Open
+  and close are two-byte commands (`A5 5A`, `C3 3C`); no single byte is a
+  command, and no parameter frame, nor any part of one that lost bytes (its
+  start byte, for example), contains either pair (PROTOCOL.md, "Why these
+  pairs"). Every serial write (a two-byte command or a whole 7-byte parameter
+  frame) goes through one writer as one `write()` call, and parameter frames
+  go out in any gripper state.
 - **A board of another protocol version is never written to** (the driver
-  speaks protocol v2 only): gripper commands answer ERROR with the reason.
+  speaks protocol 2.1 only): gripper commands answer ERROR with the reason. A
+  firmware 2.0 board (protocol 2.0, single-byte open and close) is refused
+  with "flash firmware 2.1".
 
 The board's closed flag is derived from sensed current (PROTOCOL.md):
 consumers must debounce and verify a latch before relying on it.
@@ -89,7 +93,7 @@ the node configures.
 |-----------|---------|---------|
 | `status_feedback` | `true` | the board sends status frames; `false` only for a gripper wired without feedback (the commanded state stands in for the board's) |
 | `command_interface` | `serial` | `serial` or `gpio` (a Raspberry Pi pin through the pigpio daemon) |
-| `gripper_open_command`, `gripper_close_command` | `0`, `1` | command bytes (GPIO: 0 low, else high) |
+| `gripper_open_command`, `gripper_close_command` | `0`, `1` | GPIO interface only: the pin level for open and close (0 low, else high); the serial interface always writes the protocol's two-byte commands |
 | `serial_port` | `/dev/ttyACM0` | serial device (a udev symlink is recommended) |
 | `serial_baudrate` | `115200` | |
 | `serial_timeout` | `0.1` | seconds, at least 0.01 |
@@ -149,11 +153,12 @@ instead of a warning. The latch rule is the same either way.
 
 `magnetic_charger_gripper_sim sim_charger_gripper_board` (node
 `/payload/charger_gripper/sim_board`) is the board, not the driver: it speaks
-protocol v2 on a pseudo-terminal and symlinks it at `serial_link`
+protocol 2.1 on a pseudo-terminal and symlinks it at `serial_link`
 (`/tmp/magnetic_charger_gripper_sim/board`); point the driver's
 `serial_port` at that link and run the driver as on the aircraft. The board
 starts powered on (frame counter 0, defaults in effect), applies set/get with
-the firmware's rules, acks every frame, takes the single command bytes, sends
+the firmware's rules, acks every frame, takes the two-byte open and close
+commands (and no single byte), sends
 a status frame at `status_publish_rate_hz` (1 Hz) while the Gazebo latch
 state is fresh, models charging into PX4's simulated battery
 (`/fmu/out/battery_status` in, `/fmu/in/sim_battery_charge` out), and
@@ -170,8 +175,8 @@ stack's aircraft model). The board talks to it over gz-transport
   `gz_state_topic` (`/sim/charger_gripper/state`), at least every
   `gz_state_timeout_s`: `key=value` pairs separated by `;`, with `armed=0|1`,
   `triggered=0|1`, `latched=0|1` and `conductor=<id>`; other keys are logged.
-  A CLOSE byte arms the latch when the gripper is open (repeated CLOSEs, which
-  the driver resends, change nothing); an OPEN byte opens it.
+  A CLOSE command arms the latch when the gripper is open (repeated CLOSEs,
+  which the driver resends, change nothing); an OPEN command opens it.
 
 `fault_false_latch` (a parameter of the board node, set at run time, `""` off)
 reproduces a board that reports closed while the gripper only touched the

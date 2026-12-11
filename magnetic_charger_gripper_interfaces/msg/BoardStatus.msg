@@ -1,8 +1,9 @@
-# One valid status frame of the board (protocol v2, PROTOCOL.md), as received:
+# One valid status frame of the board (protocol 2.1, PROTOCOL.md), as received:
 # not averaged. Published on <namespace>/board_status (best effort) for every
 # valid frame, about 1 Hz.
 
 builtin_interfaces/Time stamp
+# 0x21 (protocol 2.1; major version in the high nibble).
 uint8 protocol_version
 # Increments by one per frame, wraps 255 -> 0, restarts at 0 at power-on.
 uint8 frame_counter

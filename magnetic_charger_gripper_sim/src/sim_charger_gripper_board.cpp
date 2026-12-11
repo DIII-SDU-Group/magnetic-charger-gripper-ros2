@@ -1,6 +1,6 @@
 // The simulated magnetic charger/gripper board (README.md, "Simulated board").
 //
-// It speaks protocol v2 (PROTOCOL.md) on a pseudo-terminal, so the real
+// It speaks protocol 2.1 (PROTOCOL.md) on a pseudo-terminal, so the real
 // driver (magnetic_charger_gripper) runs against it unchanged: the driver
 // opens the link `serial_link` (a symlink to the pseudo-terminal) as its
 // serial port. The board:
@@ -9,8 +9,9 @@
 //   holds a conductor, the charging model's power and charger status, PX4's
 //   simulated battery voltage, a sensed core current, the P&O phase and
 //   "defaults in effect";
-// - takes the single command bytes (0x00/'o' open, 0x01 close) and the
-//   parameter command frames as the firmware does, and acks every frame;
+// - takes the two-byte commands (A5 5A open, C3 3C close) and the parameter
+//   command frames as the firmware does, and acks every frame; single bytes
+//   are never commands;
 // - drives the Gazebo latch over gz-transport (`armed`, `open`) and feeds
 //   PX4's simulated battery charge input;
 // - can fake a false cable latch (`fault_false_latch`, false_latch_fault.hpp).
@@ -156,7 +157,7 @@ public:
     state_timer_ = this->create_wall_timer(std::chrono::seconds(1), [this]() {PublishState();});
     StartGzBridge();
     RCLCPP_INFO(
-      this->get_logger(), "Simulated charger/gripper board (protocol v2) on %s; status at %.2f Hz.",
+      this->get_logger(), "Simulated charger/gripper board (protocol 2.1) on %s; status at %.2f Hz.",
       serial_link_.c_str(), status_publish_rate_hz_);
   }
 
@@ -245,7 +246,7 @@ private:
     if (!out.command) {
       return;
     }
-    if (*out.command == p::kCloseByte) {
+    if (*out.command == p::Command::kClose) {
       OnClose();
     } else {
       OnOpen();

@@ -19,15 +19,16 @@ what it overrode, and an overridden OPEN stays commanded until a CLOSE.
 - the bench override (``bench_open``) also asks the integrator's bench
   interlock, the class the ``bench_interlock`` parameter names
   (magnetic_charger_gripper.bench_interlock);
-- protocol v2 (PROTOCOL.md): status frames and acks are framed, checked and
+- protocol 2.1 (PROTOCOL.md): status frames and acks are framed, checked and
   counted (magnetic_charger_gripper.protocol); a board of another protocol
-  version is reported and never driven;
+  version (a firmware 2.0 board too) is reported and never driven;
 - the board's runtime parameters are written at start, after a board
   restart or "defaults in effect", and on every change, each frame checked by
-  its ack (magnetic_charger_gripper.board_parameters); writes are deferred
-  while the board reports the gripper CLOSED;
-- every serial write (a command byte or a whole 7-byte frame) goes through
-  one writer, as one write() call: a frame is never split or interleaved.
+  its ack (magnetic_charger_gripper.board_parameters); writes wait while the
+  link is not up;
+- every serial write (a two-byte open or close command or a whole 7-byte
+  frame) goes through one writer, as one write() call: a command or frame is
+  never split or interleaved.
 
 Parameters are plain ROS parameters with absolute names under
 ``/payload/charger_gripper/`` (README.md lists them); they are read when the
@@ -81,7 +82,10 @@ from magnetic_charger_gripper.board_parameters import (
 )
 from magnetic_charger_gripper.protocol import (
     CHARGER_POWER_THRES,
+    CLOSE_COMMAND,
+    OPEN_COMMAND,
     PROTOCOL_VERSION,
+    PROTOCOL_VERSION_2_0,
     THRESHOLD_HIGH,
     THRESHOLD_LOW,
     Ack,
@@ -89,6 +93,7 @@ from magnetic_charger_gripper.protocol import (
     StatusFrame,
     StreamParser,
     parameter_problem,
+    protocol_version_name,
 )
 
 from threading import Lock, Thread
@@ -123,14 +128,13 @@ ERROR_LOG_PERIOD_S = 5.0
 # server can manage them by name).
 PARAMETER_PREFIX = "/payload/charger_gripper/"
 GRIPPER_COMMAND_INTERFACES = ("serial", "gpio")
-# The board's runtime parameters (protocol v2): ROS parameter -> board id.
+# The board's runtime parameters (protocol 2.1): ROS parameter -> board id.
 BOARD_PARAMETERS = {
     "/payload/charger_gripper/board_threshold_high_mode3_mode1": THRESHOLD_HIGH,
     "/payload/charger_gripper/board_threshold_low_mode3_mode1": THRESHOLD_LOW,
     "/payload/charger_gripper/board_charger_power_threshold": CHARGER_POWER_THRES,
 }
-# Board parameter writes need a board status frame at most this old that
-# reports the gripper OPEN.
+# Board parameter writes need a board status frame at most this old.
 PARAMETER_WRITE_FRAME_MAX_AGE_S = 2.5
 LINK_STATUS_PERIOD_S = 1.0
 
@@ -699,9 +703,11 @@ class ChargerGripperNode(Node):
             self._log_callback_error("_serial_reconnect_callback", exc)
 
     def _write_gripper_command(self, command: str) -> None:
-        """The controller's writer; raises on an I/O error."""
-        value = self.gripper_open_command_ if command == "open" else self.gripper_close_command_
+        """The controller's writer; raises on an I/O error. Serial: the
+        protocol's two-byte command, as one write(); GPIO: the level that
+        gripper_open_command / gripper_close_command give."""
         if self.gripper_command_interface_ == "gpio":
+            value = self.gripper_open_command_ if command == "open" else self.gripper_close_command_
             if self.pi_gpio_ is None:
                 raise RuntimeError("pigpio is not connected")
             level = 0 if value == 0x00 else 1
@@ -711,11 +717,11 @@ class ChargerGripperNode(Node):
                 self.pi_gpio_.set_mode(self.charger_gripper_rpi_gpio_pin_, self.pigpio_.OUTPUT)
                 self.gpio_output_set_ = True
             return
-        self._serial_write(bytes([value]))
+        self._serial_write(OPEN_COMMAND if command == "open" else CLOSE_COMMAND)
 
     def _serial_write(self, data: bytes) -> None:
-        """The single serial writer: a command byte or a whole frame, as one
-        write() call, never interleaved with another write. Raises on an I/O
+        """The single serial writer: a two-byte command or a whole frame, as
+        one write() call, never interleaved with another write. Raises on an I/O
         error (the caller closes the link: a partial frame is never
         continued, and the board drops it after 100 ms)."""
         with self.write_lock_:
@@ -768,9 +774,9 @@ class ChargerGripperNode(Node):
             self.get_logger().error(f"Charger/gripper: board parameters not applied: {problem}")
 
     def _parameter_write_problem(self, now: float) -> str | None:
-        """Why no parameter frame may be written now, or None. A frame whose
-        start byte got lost would turn its 0x00 bytes into OPEN commands, so
-        frames go out only while the board reports the gripper OPEN."""
+        """Why no parameter frame may be written now, or None. Frames go out
+        in any gripper state: in protocol 2.1 no frame, nor any part of a frame
+        that lost bytes, is an open or close command (PROTOCOL.md)."""
         if self.ser_ is None or self.controller_ is None or not self.controller_.ready():
             return "the board link is not up"
         if self.parser_.version_mismatch:
@@ -778,8 +784,6 @@ class ChargerGripperNode(Node):
         frame, last = self.last_board_frame_, self.parser_.last_status_time
         if frame is None or last is None or now - last > PARAMETER_WRITE_FRAME_MAX_AGE_S:
             return "no fresh board status frame"
-        if frame.gripper_status != GripperStatus.GRIPPER_STATUS_OPEN:
-            return "the board reports the gripper CLOSED (a lost frame byte could open it)"
         return None
 
     # ------------------------------------------------------------- callbacks
@@ -897,16 +901,26 @@ class ChargerGripperNode(Node):
         problem = None
         if self.parser_.version_mismatch:
             stats = self.parser_.stats
-            kind = "protocol v1" if stats.v1_frames else "an unknown protocol version"
-            problem = (f"the board sends {kind} status frames; this driver needs protocol "
-                       f"v{PROTOCOL_VERSION} firmware and writes nothing to it")
+            needed = (f"this driver needs protocol {protocol_version_name(PROTOCOL_VERSION)} "
+                      f"(firmware 2.1 or later) and writes nothing to it")
+            if stats.v1_frames and stats.other_version is None:
+                problem = f"the board sends protocol v1 status frames (firmware v1); {needed}"
+            elif stats.other_version == PROTOCOL_VERSION_2_0:
+                problem = ("the board runs firmware 2.0 (protocol 2.0, single-byte open and close, "
+                           f"which a lost frame byte could trigger); flash firmware 2.1: {needed}")
+            elif stats.other_version is not None:
+                problem = (f"the board sends protocol version 0x{stats.other_version:02X} status frames; "
+                           f"{needed}")
+            else:
+                problem = f"the board sends status frames of an unknown protocol version; {needed}"
         if self.controller_ is not None and self.controller_.link_problem != problem:
             self.controller_.link_problem = problem
             self.controller_.dirty = True
             if problem:
                 self.get_logger().error(f"Charger/gripper: {problem}.")  # log: edge (version mismatch)
             else:
-                self.get_logger().info("Charger/gripper: protocol v2 frames received.")  # log: edge
+                self.get_logger().info(  # log: edge
+                    f"Charger/gripper: protocol {protocol_version_name(PROTOCOL_VERSION)} frames received.")
             self.publish_link_status()
 
     def _link_state(self, now: float) -> tuple[int, str]:

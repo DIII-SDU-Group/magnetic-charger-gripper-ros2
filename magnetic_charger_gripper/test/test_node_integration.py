@@ -48,13 +48,34 @@ from std_msgs.msg import String  # noqa: E402
 PACKAGE = Path(__file__).resolve().parents[1]
 TEST_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PACKAGE))
-from magnetic_charger_gripper.testing import FakeBoard, kill_test_process, spawn_test_process  # noqa: E402
+from magnetic_charger_gripper.protocol import CLOSE_COMMAND, OPEN_COMMAND, PROTOCOL_VERSION, PROTOCOL_VERSION_2_0  # noqa: E402
+from magnetic_charger_gripper.testing import (  # noqa: E402
+    CLOSE_CODE,
+    OPEN_CODE,
+    FakeBoard,
+    kill_test_process,
+    spawn_test_process,
+)
 
 NODE_SCRIPT = PACKAGE / "scripts/charger_gripper_node.py"
 INTERLOCK = "topic_bench_interlock:TopicBenchInterlock"
 NODE = "/payload/charger_gripper/charger_gripper"
-OPEN_BYTE, CLOSE_BYTE = 0x00, 0x01
 CONFIGURE, CLEANUP, ACTIVATE, DEACTIVATE, ACTIVE_SHUTDOWN = 1, 2, 3, 4, 7
+
+
+def written_commands(raw: list[int]) -> list[bytes]:
+    """The driver's writes split into whole 7-byte frames (skipped) and the
+    two-byte commands, which are returned; anything else fails."""
+    data, index, commands = bytes(raw), 0, []
+    while index < len(data):
+        if data[index] == 0xFB:
+            index += 7
+            continue
+        assert data[index:index + 2] in (OPEN_COMMAND, CLOSE_COMMAND), data.hex()
+        commands.append(data[index:index + 2])
+        index += 2
+    assert index == len(data), data.hex()
+    return commands
 GRIPPER_OPEN, GRIPPER_CLOSED = 0, 1
 
 
@@ -307,7 +328,11 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     h.board.gripper_status = GRIPPER_CLOSED
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
     time.sleep(2.0)
-    assert h.board.bytes_since() and set(h.board.bytes_since()) == {CLOSE_BYTE}
+    assert h.board.bytes_since() and set(h.board.bytes_since()) == {CLOSE_CODE}
+    # Every command is the two-byte CLOSE, written whole; nothing else but
+    # whole 7-byte parameter frames goes out.
+    commands = written_commands(h.board.raw_since())
+    assert commands and set(commands) == {CLOSE_COMMAND}
     assert "adopted the board's state as the commanded state: close" in h.log_text()
 
     # deactivate: nothing more is written
@@ -318,7 +343,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     # activate again: only CLOSE, after a fresh frame
     h.transition(ACTIVATE)
     time.sleep(2.5)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
+    assert set(h.board.bytes_since(mark)) == {CLOSE_CODE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
 
     # deactivate, cleanup, configure, activate (a parameter cold restart)
     h.transition(DEACTIVATE)
@@ -328,7 +353,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     assert h.board.bytes_since(mark) == []
     activate(h)
     time.sleep(2.5)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
+    assert set(h.board.bytes_since(mark)) == {CLOSE_CODE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
 
     # a crash (SIGKILL) and a respawn configured and activated as Supervision does
     for sig in (signal.SIGKILL, signal.SIGTERM, signal.SIGINT):
@@ -338,7 +363,7 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
         activate(h)
         h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE)
         time.sleep(1.5)
-        assert set(h.board.bytes_since(mark)) <= {CLOSE_BYTE}
+        assert set(h.board.bytes_since(mark)) <= {CLOSE_CODE}
 
     # an OPEN request while hanging disarmed is refused
     response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
@@ -357,8 +382,8 @@ def test_restarts_and_lifecycle_cycles_while_latched_never_write_open(harness):
     h.transition(ACTIVE_SHUTDOWN)
     h.process.wait(timeout=10.0)
     time.sleep(1.0)
-    assert h.board.bytes_since(mark) == [] or set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
-    assert OPEN_BYTE not in h.all_bytes(), h.log_text()
+    assert h.board.bytes_since(mark) == [] or set(h.board.bytes_since(mark)) == {CLOSE_CODE}
+    assert OPEN_CODE not in h.all_bytes(), h.log_text()
 
 
 def test_open_gate_through_the_service(harness):
@@ -376,7 +401,7 @@ def test_open_gate_through_the_service(harness):
     refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
     assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
     time.sleep(1.0)
-    assert OPEN_BYTE not in h.all_bytes()
+    assert OPEN_CODE not in h.all_bytes()
 
     # Leave Cable: armed, pushing, PX4 airborne: OPEN accepted and written.
     h.px4 = "flying"
@@ -385,7 +410,7 @@ def test_open_gate_through_the_service(harness):
     accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
     assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
     time.sleep(0.3)
-    assert OPEN_BYTE in h.board.bytes_since(mark)
+    assert OPEN_CODE in h.board.bytes_since(mark)
     # While the board has not confirmed OPEN, the node follows PX4's thrust.
     assert h.node.count_subscribers(setpoint_topic) >= 1
     h.board.gripper_status = GRIPPER_OPEN
@@ -403,7 +428,7 @@ def test_open_gate_through_the_service(harness):
     mark = time.monotonic()
     assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
     time.sleep(1.2)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since(mark)) == {CLOSE_CODE}
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_OPEN)
 
     # On the ground with the board reporting OPEN, OPEN (disarm the magnet) is allowed.
@@ -427,9 +452,11 @@ def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
     # board still CLOSED. (Switching only after the service response arrived
     # let the node's 500 ms resend go out while PX4 correctly still reported
     # flight whenever the response took longer than a command period: a third
-    # OPEN byte, 2026-12-10.)
+    # OPEN, 2026-12-10.)
+    asked = time.monotonic()
+
     def land_on_open(byte):
-        if byte == OPEN_BYTE:
+        if OPEN_CODE in h.board.bytes_since(asked):
             h.px4 = "ground"
     h.board.on_received = land_on_open
     assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == 0
@@ -437,8 +464,8 @@ def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
     assert state.command == GripperCommandState.COMMAND_CLOSE
     mark = time.monotonic()
     time.sleep(2.0)
-    assert set(h.board.bytes_since(mark)) == {CLOSE_BYTE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
-    assert h.all_bytes().count(OPEN_BYTE) <= 2  # the accepted write (and at most one resend in flight)
+    assert set(h.board.bytes_since(mark)) == {CLOSE_CODE}, ([hex(b) for b in h.board.raw_since(mark)], h.log_text()[-3000:])
+    assert h.all_bytes().count(OPEN_CODE) <= 2  # the accepted write (and at most one resend in flight)
 
 
 def test_bench_override(harness):
@@ -460,7 +487,7 @@ def test_bench_override(harness):
     time.sleep(0.5)
     refused = h.bench_open()
     assert refused.response == GripperBenchOpen.Response.RESPONSE_REFUSED and "on the cable" in refused.message
-    assert OPEN_BYTE not in h.all_bytes()
+    assert OPEN_CODE not in h.all_bytes()
 
     h.set_interlock_reason("")
     time.sleep(0.5)
@@ -468,7 +495,7 @@ def test_bench_override(harness):
     accepted = h.bench_open()
     assert accepted.response == GripperBenchOpen.Response.RESPONSE_SUCCESS, accepted.message
     time.sleep(0.3)
-    assert OPEN_BYTE in h.board.bytes_since(mark)
+    assert OPEN_CODE in h.board.bytes_since(mark)
     h.board.gripper_status = GRIPPER_OPEN
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
     assert "BENCH OVERRIDE" in h.log_text()
@@ -531,7 +558,7 @@ def test_serial_loss_and_reconnect(harness):
     h.board.gripper_status = GRIPPER_CLOSED
     h.wait_commanded(lambda s: s.board_status == GRIPPER_CLOSED)
     time.sleep(1.0)
-    assert set(h.board.bytes_since()) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since()) == {CLOSE_CODE}
 
     # The adapter disappears and comes back as a new device behind the same link.
     h.board.close()
@@ -544,8 +571,8 @@ def test_serial_loss_and_reconnect(harness):
     assert h.process.poll() is None, h.log_text()
     replacement.gripper_status = GRIPPER_CLOSED
     time.sleep(2.5)
-    assert replacement.bytes_since() and set(replacement.bytes_since()) == {CLOSE_BYTE}
-    assert OPEN_BYTE not in h.all_bytes()
+    assert replacement.bytes_since() and set(replacement.bytes_since()) == {CLOSE_CODE}
+    assert OPEN_CODE not in h.all_bytes()
     log = h.log_text()
     assert "link lost" in log and "serial port reopened" in log, log
 
@@ -563,7 +590,7 @@ def test_the_guis_operator_override_opens_on_the_cable_and_is_not_withdrawn(harn
     # Without the override (automated callers): refused.
     refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
     assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
-    assert OPEN_BYTE not in h.all_bytes()
+    assert OPEN_CODE not in h.all_bytes()
 
     # The operator's Open: accepted and written, with a WARN naming what it overrode.
     mark = time.monotonic()
@@ -573,13 +600,14 @@ def test_the_guis_operator_override_opens_on_the_cable_and_is_not_withdrawn(harn
     assert "operator override" in accepted.message and "CLOSED (latched)" in accepted.message
     assert "disarmed" in accepted.message
     time.sleep(0.3)
-    assert OPEN_BYTE in h.board.bytes_since(mark)
+    assert OPEN_CODE in h.board.bytes_since(mark)
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN)
     log = h.log_text()
     assert "OPERATOR OVERRIDE" in log and "the board reports the gripper CLOSED (latched)" in log, log
     # The board keeps reporting CLOSED and PX4 disarmed: the OPEN is resent, never withdrawn.
     time.sleep(4.0)
-    assert set(h.board.bytes_since(after)) == {OPEN_BYTE}
+    assert set(h.board.bytes_since(after)) == {OPEN_CODE}
+    assert set(written_commands(h.board.raw_since(after))) == {OPEN_COMMAND}
     assert h.commanded[-1].command == GripperCommandState.COMMAND_OPEN
     assert "withdrawn" not in h.commanded[-1].last_refusal_reason
     assert "withdrawn" not in h.log_text()
@@ -596,7 +624,7 @@ def test_the_guis_operator_override_opens_on_the_cable_and_is_not_withdrawn(harn
     after = time.monotonic()
     assert closed.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
     time.sleep(1.2)
-    assert set(h.board.bytes_since(after)) == {CLOSE_BYTE}
+    assert set(h.board.bytes_since(after)) == {CLOSE_CODE}
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE)
     assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN).gripper_command_response == \
         GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
@@ -618,7 +646,7 @@ def test_a_restart_after_an_operator_open_adopts_the_board_and_never_writes_open
     activate(h)
     h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
     time.sleep(2.0)
-    assert h.board.bytes_since(mark) and set(h.board.bytes_since(mark)) == {CLOSE_BYTE}
+    assert h.board.bytes_since(mark) and set(h.board.bytes_since(mark)) == {CLOSE_CODE}
     assert "adopted the board's state as the commanded state: close" in h.log_text()
 
 
@@ -653,17 +681,14 @@ HIGH, LOW, POWER = (
     "board_threshold_high_mode3_mode1", "board_threshold_low_mode3_mode1", "board_charger_power_threshold")
 
 
-def test_parameters_are_deferred_while_closed_then_written_verified_and_resent_after_a_restart(harness):
+def test_parameters_are_written_while_closed_verified_and_resent_after_a_restart(harness):
+    """Protocol 2.1: no frame, nor any part of one, is an OPEN, so the
+    parameters go out while the board reports the gripper CLOSED too."""
     h = harness
     h.extra_params = {HIGH: "1960", LOW: "1950", POWER: "80"}
     h.start_node()
     activate(h)
-    h.board.gripper_status = GRIPPER_CLOSED  # latched: no frame may go out
-    h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_DEFERRED)
-    time.sleep(2.0)
-    assert h.board.frames_since() == []
-
-    h.board.gripper_status = GRIPPER_OPEN
+    h.board.gripper_status = GRIPPER_CLOSED  # latched
     state = h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC)
     assert h.board.parameters.values == {1: 1960, 2: 1950, 3: 80}
     assert (state.effective_threshold_high, state.effective_threshold_low,
@@ -675,14 +700,18 @@ def test_parameters_are_deferred_while_closed_then_written_verified_and_resent_a
     assert [pid for k, pid in enumerate(order) if k == 0 or order[k - 1] != pid] == [2, 1, 3], order
     assert all(len(frame) == 7 for frame in h.board.frames_since())
     h.wait_link(lambda s: not s.defaults_in_effect)
-    assert h.board_status and h.board_status[-1].protocol_version == 2
+    assert h.board_status and h.board_status[-1].protocol_version == PROTOCOL_VERSION
+    assert OPEN_CODE not in h.all_bytes()
+    assert h.commanded[-1].command == GripperCommandState.COMMAND_CLOSE
 
-    # A power cycle of the board: counter back to 0, defaults in force.
+    # A power cycle of the board while latched: counter back to 0, defaults
+    # in force; the driver writes its values again at once.
     h.board.restart()
     h.wait_link(lambda s: s.board_restarts >= 1 or s.parameter_syncs_completed >= 2)
     h.wait_link(lambda s: s.parameter_syncs_completed >= 2 and s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC)
     assert h.board.parameters.values == {1: 1960, 2: 1950, 3: 80}
     assert "writing the board's parameters" in h.log_text()
+    assert OPEN_CODE not in h.all_bytes()
 
 
 def test_a_live_change_is_written_at_once_and_invalid_values_are_refused(harness):
@@ -720,7 +749,7 @@ def test_a_silent_board_parameter_path_degrades_but_never_blocks_open_or_close(h
     response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
     assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
     time.sleep(0.3)
-    assert CLOSE_BYTE in h.board.bytes_since(mark)
+    assert CLOSE_CODE in h.board.bytes_since(mark)
     # The board answers again: the backoff retry puts the values in force.
     h.board.drop_acks = False
     h.wait_link(lambda s: s.parameter_state == BoardLinkStatus.PARAMETERS_IN_SYNC, timeout=20.0)
@@ -744,3 +773,25 @@ def test_a_v1_board_is_refused_and_never_written_to(harness):
     time.sleep(1.5)
     assert h.board.raw_since() == []
     assert "protocol v1" in h.log_text()
+
+
+def test_a_firmware_2_0_board_is_refused_and_never_written_to(harness):
+    """A protocol 2.0 board takes single-byte commands, which a frame that lost
+    its start byte could trigger: it is reported and never written to."""
+    h = harness
+    h.board.close()
+    h.board = FakeBoard(protocol=PROTOCOL_VERSION_2_0)
+    h.boards.append(h.board)
+    h.link.unlink()
+    h.link.symlink_to(h.board.slave_path)
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_OPEN
+    state = h.wait_link(lambda s: s.link_state == BoardLinkStatus.LINK_VERSION_MISMATCH)
+    assert "firmware 2.0" in state.link_message and "flash firmware 2.1" in state.link_message, state.link_message
+    response = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE)
+    assert response.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_ERROR
+    assert "firmware 2.0" in response.message
+    time.sleep(1.5)
+    assert h.board.raw_since() == [] and h.board.frames_since() == []
+    assert "firmware 2.0" in h.log_text()

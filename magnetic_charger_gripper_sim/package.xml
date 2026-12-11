@@ -5,7 +5,7 @@
   <version>1.0.0</version>
   <description>
     Simulated magnetic charger/gripper board for Gazebo and PX4 SITL: protocol
-    v2 on a pseudo-terminal for the real driver, a Gazebo latch over
+    2.1 on a pseudo-terminal for the real driver, a Gazebo latch over
     gz-transport, a charging model that feeds PX4's simulated battery, and a
     false-latch fault for qualification.
   </description>

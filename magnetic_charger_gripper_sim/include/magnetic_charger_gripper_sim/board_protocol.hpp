@@ -1,6 +1,7 @@
-// The board's side of serial protocol v2 (PROTOCOL.md), for the simulated
+// The board's side of serial protocol 2.1 (PROTOCOL.md), for the simulated
 // board: status and ack frames, the runtime parameters and their rules, and
-// the receive state machine for command bytes and command frames. No ROS.
+// the receive state machine for the two-byte open and close commands and the
+// command frames. No ROS.
 
 #pragma once
 
@@ -13,7 +14,9 @@
 namespace magnetic_charger_gripper_sim::protocol
 {
 
-constexpr uint8_t kProtocolVersion = 2;
+// Status frame byte 1: major version in the high nibble, minor in the low
+// nibble (0x21 = protocol 2.1; firmware 2.0 sent 0x02).
+constexpr uint8_t kProtocolVersion = 0x21;
 constexpr uint8_t kStatusStart = 0xFA;
 constexpr uint8_t kStatusEnd = 0xFC;
 constexpr std::size_t kStatusFrameLength = 15;
@@ -32,9 +35,13 @@ constexpr uint8_t kAckUnknown = 3;
 constexpr uint8_t kAckMalformed = 4;
 constexpr uint8_t kFlagPoHigh = 0x01;
 constexpr uint8_t kFlagDefaultsInEffect = 0x02;
-constexpr uint8_t kOpenByte = 0x00;
-constexpr uint8_t kOpenChar = 'o';
-constexpr uint8_t kCloseByte = 0x01;
+// Two-byte commands, back to back outside a command frame; no single byte is
+// a command. The second byte must follow within kCommandPairTimeoutS.
+constexpr uint8_t kOpenFirst = 0xA5;
+constexpr uint8_t kOpenSecond = 0x5A;
+constexpr uint8_t kCloseFirst = 0xC3;
+constexpr uint8_t kCloseSecond = 0x3C;
+constexpr double kCommandPairTimeoutS = 0.1;
 // A partial command frame is dropped (with a malformed ack) after this long
 // without a byte.
 constexpr double kCommandFrameTimeoutS = 0.1;
@@ -163,13 +170,15 @@ private:
   bool defaults_in_effect_{true};
 };
 
-// The receive state machine: feed every received byte; poll the timeout.
+enum class Command : uint8_t { kOpen, kClose };
+
+// The receive state machine: feed every received byte; poll the timeouts.
 class CommandParser
 {
 public:
   struct Output
   {
-    std::optional<uint8_t> command;  // an open or close byte outside a frame
+    std::optional<Command> command;  // a two-byte open or close outside a frame
     std::optional<std::array<uint8_t, kAckFrameLength>> ack;
   };
 
@@ -177,12 +186,16 @@ public:
   : parameters_(parameters) {}
 
   bool in_frame() const {return length_ > 0;}
+  bool pair_pending() const {return pending_ != 0;}
 
   Output Poll(double now)
   {
     Output out;
     if (length_ > 0 && now - last_byte_time_ > kCommandFrameTimeoutS) {
       out.ack = AckPartial(kAckMalformed);
+    }
+    if (pending_ != 0 && now - pending_time_ > kCommandPairTimeoutS) {
+      pending_ = 0;  // the second byte did not follow
     }
     return out;
   }
@@ -191,12 +204,8 @@ public:
   {
     Output out = Poll(now);
     if (length_ == 0) {
-      if (byte == kCommandStart) {
-        Start(byte, now);
-      } else if (byte == kOpenByte || byte == kOpenChar || byte == kCloseByte) {
-        out.command = byte;
-      }
-      return out;  // every other byte is ignored
+      Idle(byte, now, out);
+      return out;
     }
     last_byte_time_ = now;
     if (length_ < kCommandFrameLength - 1) {
@@ -205,9 +214,8 @@ public:
     }
     if (byte != kCommandEnd) {
       out.ack = AckPartial(kAckMalformed);
-      if (byte == kCommandStart) {
-        Start(byte, now);  // most likely the next frame
-      }
+      // The frame lost a byte: its seventh byte is what was sent next.
+      Idle(byte, now, out);
       return out;
     }
     buffer_[length_++] = byte;
@@ -216,8 +224,34 @@ public:
   }
 
 private:
+  // A byte outside a frame: a frame start, a pair's first or second byte, or
+  // ignored.
+  void Idle(uint8_t byte, double now, Output & out)
+  {
+    if (pending_ != 0) {
+      const uint8_t first = pending_;
+      pending_ = 0;
+      if (first == kOpenFirst && byte == kOpenSecond) {
+        out.command = Command::kOpen;
+        return;
+      }
+      if (first == kCloseFirst && byte == kCloseSecond) {
+        out.command = Command::kClose;
+        return;
+      }
+      // Not the second byte: the byte is parsed on its own.
+    }
+    if (byte == kCommandStart) {
+      Start(byte, now);
+    } else if (byte == kOpenFirst || byte == kCloseFirst) {
+      pending_ = byte;
+      pending_time_ = now;
+    }
+  }
+
   void Start(uint8_t byte, double now)
   {
+    pending_ = 0;
     buffer_[0] = byte;
     length_ = 1;
     last_byte_time_ = now;
@@ -254,6 +288,8 @@ private:
   std::array<uint8_t, kCommandFrameLength> buffer_{};
   std::size_t length_{0};
   double last_byte_time_{0.0};
+  uint8_t pending_{0};  // a pair's first byte, 0 when none
+  double pending_time_{0.0};
 };
 
 }  // namespace magnetic_charger_gripper_sim::protocol

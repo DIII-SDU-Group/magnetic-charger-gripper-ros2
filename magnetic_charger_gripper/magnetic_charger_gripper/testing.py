@@ -2,21 +2,28 @@
 that integrate it.
 
 The driver opens ``FakeBoard.slave_path`` (or a symlink to it) as its serial
-port. The fake behaves as PROTOCOL.md describes a protocol v2 board:
+port. The fake behaves as PROTOCOL.md describes a protocol 2.1 board:
 
 - while ``gripper_status`` is not None it sends a 15-byte status frame every
   ``period_s`` with an incrementing counter and the "defaults in effect" flag
   until a parameter is set;
 - it reads the driver's bytes as the firmware does: a 0xFB starts a 7-byte
   command frame (any byte is data inside it; a wrong end byte or 100 ms
-  without a byte ends it with a "malformed" ack), and outside a frame 0x00
-  or 'o' is OPEN and 0x01 is CLOSE, every other byte ignored;
+  without a byte ends it with a "malformed" ack, and a wrong end byte is then
+  read as if outside a frame), and outside a frame ``A5 5A`` (the second
+  byte within 100 ms) is OPEN and ``C3 3C`` is CLOSE; single bytes are never
+  commands;
 - it applies set/get with the firmware's ranges and LOW <= HIGH and answers
   every command frame with an ack.
 
+The commands it read are recorded as codes, ``OPEN_CODE`` (0x00) and
+``CLOSE_CODE`` (0x01) (``bytes_since``).
+
 Knobs for tests: ``drop_acks`` (answer nothing), ``corrupt_next_acks``
 (bad checksums), ``restart()`` (counter and parameters back to power-on),
-``protocol=1`` (a v1 board: 9-byte frames, no parameter frames) and
+``protocol=PROTOCOL_VERSION_2_0`` (a firmware 2.0 board: version byte 0x02,
+single-byte commands 0x00/'o' open and 0x01 close), ``protocol=1`` (a v1
+board: 9-byte frames, single-byte commands, no parameter frames) and
 ``on_received`` (called with each received byte).
 """
 
@@ -37,7 +44,7 @@ from magnetic_charger_gripper.protocol import (
     ACK_OK,
     ACK_OUT_OF_RANGE,
     ACK_UNKNOWN,
-    CLOSE_BYTE,
+    CLOSE_COMMAND,
     CMD_END,
     CMD_FRAME_LEN,
     CMD_START,
@@ -45,8 +52,10 @@ from magnetic_charger_gripper.protocol import (
     FLAG_PO_HIGH,
     OP_GET,
     OP_SET,
-    OPEN_BYTE,
+    OPEN_COMMAND,
     PARAMETERS,
+    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_2_0,
     THRESHOLD_HIGH,
     THRESHOLD_LOW,
     StatusFrame,
@@ -99,6 +108,15 @@ def kill_test_process(process: subprocess.Popen | None, sig: int = signal.SIGKIL
         process.wait(timeout=timeout)
 
 COMMAND_FRAME_TIMEOUT_S = 0.1
+COMMAND_PAIR_TIMEOUT_S = 0.1
+
+# The commands the fake board read, as recorded in ``FakeBoard.commands``.
+OPEN_CODE = 0x00
+CLOSE_CODE = 0x01
+# Protocol 2.0 and v1 boards: single command bytes.
+_SINGLE_BYTE_COMMANDS = {0x00: OPEN_CODE, ord("o"): OPEN_CODE, 0x01: CLOSE_CODE}
+_PAIRS = {(OPEN_COMMAND[0], OPEN_COMMAND[1]): OPEN_CODE, (CLOSE_COMMAND[0], CLOSE_COMMAND[1]): CLOSE_CODE}
+_PAIR_FIRST = {OPEN_COMMAND[0], CLOSE_COMMAND[0]}
 
 
 class FakeBoardParameters:
@@ -126,14 +144,14 @@ class FakeBoardParameters:
 class FakeBoard:
     """The board side of a pseudo-terminal."""
 
-    def __init__(self, period_s: float = 1.0, protocol: int = 2):
+    def __init__(self, period_s: float = 1.0, protocol: int = PROTOCOL_VERSION):
         self.master, slave = pty.openpty()
         self.slave_path = os.ttyname(slave)
         os.close(slave)  # the driver opens it by path
         os.set_blocking(self.master, False)
         self.protocol = protocol
         self.received: list[tuple[float, int]] = []   # every byte
-        self.commands: list[tuple[float, int]] = []   # single command bytes, as the board reads them
+        self.commands: list[tuple[float, int]] = []   # OPEN_CODE / CLOSE_CODE, as the board reads them
         self.frames: list[tuple[float, bytes]] = []   # complete command frames
         self.acks_sent: list[bytes] = []
         self.gripper_status: int | None = None  # None: silent
@@ -154,6 +172,8 @@ class FakeBoard:
         self.closed = False
         self._frame = bytearray()
         self._frame_time = 0.0
+        self._pending: int | None = None  # a pair's first byte
+        self._pending_time = 0.0
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -173,7 +193,8 @@ class FakeBoard:
             counter=self.counter, battery_voltage_x100=self.battery_voltage_raw,
             charging_power_x10=self.charging_power_raw, charger_status=self.charger_status,
             operating_mode=self.operating_mode, gripper_status=gripper,
-            sensed_current_raw=self.sensed_current_raw, flags=flags))
+            sensed_current_raw=self.sensed_current_raw, flags=flags),
+            version=self.protocol)
         self.counter = (self.counter + 1) & 0xFF
         return data
 
@@ -183,6 +204,7 @@ class FakeBoard:
             self.counter = 0
             self.parameters = FakeBoardParameters()
             self._frame.clear()
+            self._pending = None
 
     # ------------------------------------------------------------ the line
     def _run(self):
@@ -215,8 +237,8 @@ class FakeBoard:
 
     def _receive(self, byte: int, now: float) -> None:
         if self.protocol == 1:
-            if byte in (OPEN_BYTE, ord("o"), CLOSE_BYTE):
-                self.commands.append((now, byte))
+            if byte in _SINGLE_BYTE_COMMANDS:
+                self.commands.append((now, _SINGLE_BYTE_COMMANDS[byte]))
             return
         if self._frame:
             self._frame_time = now
@@ -225,17 +247,37 @@ class FakeBoard:
                 return
             if byte != CMD_END:
                 self._ack_partial(ACK_MALFORMED)
-                if byte == CMD_START:
-                    self._frame.append(byte)
+                if self.protocol == PROTOCOL_VERSION_2_0:
+                    if byte == CMD_START:
+                        self._frame.append(byte)
+                    return
+                self._idle(byte, now)  # the frame lost a byte: this one was sent next
                 return
             self._frame.append(byte)
             self._finish_frame(now)
             return
+        if self.protocol == PROTOCOL_VERSION_2_0:
+            if byte == CMD_START:
+                self._frame.append(byte)
+                self._frame_time = now
+            elif byte in _SINGLE_BYTE_COMMANDS:
+                self.commands.append((now, _SINGLE_BYTE_COMMANDS[byte]))
+            return
+        self._idle(byte, now)
+
+    def _idle(self, byte: int, now: float) -> None:
+        """A byte outside a frame (protocol 2.1)."""
+        if self._pending is not None:
+            first, self._pending = self._pending, None
+            code = _PAIRS.get((first, byte))
+            if code is not None and now - self._pending_time <= COMMAND_PAIR_TIMEOUT_S:
+                self.commands.append((now, code))
+                return
         if byte == CMD_START:
             self._frame.append(byte)
             self._frame_time = now
-        elif byte in (OPEN_BYTE, ord("o"), CLOSE_BYTE):
-            self.commands.append((now, byte))
+        elif byte in _PAIR_FIRST:
+            self._pending, self._pending_time = byte, now
 
     def _finish_frame(self, now: float) -> None:
         frame = bytes(self._frame)
@@ -281,7 +323,10 @@ class FakeBoard:
         os.write(self.master, data)
 
     def bytes_since(self, since: float = 0.0) -> list[int]:
-        """The single command bytes the board read (OPEN 0x00, CLOSE 0x01)."""
+        """The commands the board read, as codes: OPEN_CODE (0x00) and
+        CLOSE_CODE (0x01). On the wire they are the two-byte commands (a
+        protocol 2.0 or v1 board: the single bytes); ``raw_since`` has the
+        bytes."""
         with self._lock:
             return [byte for when, byte in self.commands if when >= since]
 

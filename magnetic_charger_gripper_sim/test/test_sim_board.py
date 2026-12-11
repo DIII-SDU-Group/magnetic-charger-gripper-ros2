@@ -1,6 +1,6 @@
 """The simulated board with the real driver against a fake Gazebo latch.
 
-Runs sim_charger_gripper_board (protocol v2 on a pseudo-terminal) and the
+Runs sim_charger_gripper_board (protocol 2.1 on a pseudo-terminal) and the
 driver (magnetic_charger_gripper charger_gripper_node.py) on the board's link,
 with a fake Gazebo latch (gz-transport publishers and subscribers only, no
 Gazebo server) in a gz partition and ROS domain of their own, and fakes PX4.

@@ -23,7 +23,7 @@ else()
   set(MCG_SIM_GZ_TRANSPORT_TARGET gz-transport12::core)
 endif()
 
-# The simulated board: protocol v2 on a pseudo-terminal, for the real driver.
+# The simulated board: protocol 2.1 on a pseudo-terminal, for the real driver.
 add_executable(sim_charger_gripper_board src/sim_charger_gripper_board.cpp)
 target_compile_features(sim_charger_gripper_board PRIVATE cxx_std_17)
 target_include_directories(sim_charger_gripper_board PRIVATE

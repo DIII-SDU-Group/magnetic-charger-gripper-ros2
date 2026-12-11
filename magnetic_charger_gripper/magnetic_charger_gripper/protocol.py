@@ -1,17 +1,20 @@
-"""The board's serial protocol v2 (no ROS): frames, checksums, the stream
+"""The board's serial protocol 2.1 (no ROS): frames, checksums, the stream
 parser and the link's health.
 
 See PROTOCOL.md at the repository root. In short (115200 8N1):
 
 - board -> driver, about 1 Hz: a 15-byte status frame
-  ``FA ver cnt Vbat(2) P(2) charger mode gripper I(2) flags xor FC``;
+  ``FA 21 cnt Vbat(2) P(2) charger mode gripper I(2) flags xor FC``;
 - board -> driver: an 8-byte ack for every command frame
   ``F8 op id value(2) status xor FC``, and unsolicited "malformed" acks;
-- driver -> board: the single command bytes ``00`` (open) and ``01``
+- driver -> board: the two-byte commands ``A5 5A`` (open) and ``C3 3C``
   (close), and 7-byte parameter command frames ``FB op id value(2) xor FD``.
+  No single byte is a command, and no frame, part of a frame or frame with
+  lost bytes forms one.
 
 There is no backwards compatibility: a board that sends another protocol
-version (a v1 board sends 9-byte frames) is reported, never driven.
+version (protocol 2.0 boards send version 0x02 and take single-byte
+commands; a v1 board sends 9-byte frames) is reported, never driven.
 """
 
 from __future__ import annotations
@@ -19,7 +22,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
-PROTOCOL_VERSION = 2
+# Status frame byte 1: major version in the high nibble, minor in the low one.
+PROTOCOL_VERSION = 0x21
+PROTOCOL_VERSION_2_0 = 0x02  # firmware 2.0.x: single-byte open and close
+
+
+def protocol_version_name(version: int) -> str:
+    """``0x21`` -> ``"2.1"``."""
+    return f"{version >> 4}.{version & 0x0F}" if version >= 0x10 else f"{version}.0"
+
 
 STATUS_START = 0xFA
 STATUS_END = 0xFC
@@ -53,9 +64,15 @@ ACK_STATUS_NAMES = {
 FLAG_PO_HIGH = 0x01
 FLAG_DEFAULTS_IN_EFFECT = 0x02
 
-# The single command bytes (unchanged from v1).
-OPEN_BYTE = 0x00
-CLOSE_BYTE = 0x01
+# The two-byte commands, each written with one write() call. A first byte
+# (>= 0x80) followed by its complement: no command frame with op, id and
+# value high byte below 0x80 (every frame with a value 0..32767) holds such a
+# pair, even with any of its bytes lost (PROTOCOL.md, "Why these pairs").
+OPEN_COMMAND = bytes([0xA5, 0x5A])
+CLOSE_COMMAND = bytes([0xC3, 0x3C])
+# The command frames' values must stay in this range for that guarantee.
+COMMAND_VALUE_MIN = 0
+COMMAND_VALUE_MAX = 0x7FFF
 
 # A partial frame not completed within this time is dropped as truncated. The
 # driver reads the port every 100 ms by default, so a frame split over two
@@ -111,7 +128,7 @@ def _int16(high: int, low: int) -> int:
 
 @dataclass(frozen=True)
 class StatusFrame:
-    """A valid v2 status frame. battery_voltage_x100 is V x 100,
+    """A valid protocol 2.1 status frame. battery_voltage_x100 is V x 100,
     charging_power_x10 the instantaneous charging power in W x 10,
     sensed_current_raw the raw 12-bit ADC value the board's closed decision
     compares (mid-scale, about 2048, is zero current)."""
@@ -168,9 +185,11 @@ def encode_ack(op: int, parameter_id: int, value: int, status: int) -> bytes:
 
 
 def encode_command(op: int, parameter_id: int, value: int = 0) -> bytes:
-    """A 7-byte parameter command frame (written with one write() call)."""
-    if not -0x8000 <= value <= 0x7FFF:
-        raise ValueError(f"value {value} does not fit int16")
+    """A 7-byte parameter command frame (written with one write() call).
+    Only values 0..32767: a negative value's high byte could be the first
+    byte of a command pair."""
+    if not COMMAND_VALUE_MIN <= value <= COMMAND_VALUE_MAX:
+        raise ValueError(f"value {value} is outside {COMMAND_VALUE_MIN}..{COMMAND_VALUE_MAX}")
     raw = value & 0xFFFF
     body = bytes([op & 0xFF, parameter_id & 0xFF, raw >> 8, raw & 0xFF])
     return bytes([CMD_START]) + body + bytes([xor_checksum(body), CMD_END])
@@ -217,6 +236,9 @@ class LinkStats:
     skipped_bytes: int = 0
     lost_frames: int = 0
     board_restarts: int = 0
+    # The version byte of the last framed frame of another version (a
+    # protocol 2.0 board sends 0x02), None when none was seen.
+    other_version: Optional[int] = None
 
 
 Event = Union[StatusFrame, Ack]
@@ -319,8 +341,8 @@ class StreamParser:
 
     @property
     def version_mismatch(self) -> bool:
-        """The board sends frames of another protocol version and no valid v2
-        frame since (or ever)."""
+        """The board sends frames of another protocol version and no valid
+        2.1 frame since (or ever)."""
         return self.last_v1_time is not None and (
             self.last_status_time is None or self.last_v1_time > self.last_status_time)
 
@@ -351,8 +373,9 @@ class StreamParser:
         return False
 
     def _try_other_version(self, now: float) -> bool:
-        """A 0xFA whose version byte is not 2: a v1 frame (9 bytes, 0xFC last)
-        or a framed frame of an unknown version. Returns True when consumed."""
+        """A 0xFA whose version byte is not 0x21: a v1 frame (9 bytes, 0xFC
+        last) or a framed frame of another version (0x02: protocol 2.0).
+        Returns True when consumed."""
         if len(self._buf) >= V1_STATUS_FRAME_LEN and self._buf[V1_STATUS_FRAME_LEN - 1] == STATUS_END:
             del self._buf[:V1_STATUS_FRAME_LEN]
             self.stats.v1_frames += 1
@@ -361,6 +384,7 @@ class StreamParser:
             return True
         if len(self._buf) >= STATUS_FRAME_LEN and self._buf[STATUS_FRAME_LEN - 1] == STATUS_END \
                 and xor_checksum(bytes(self._buf[1:13])) == self._buf[13]:
+            self.stats.other_version = self._buf[1]
             del self._buf[:STATUS_FRAME_LEN]
             self.stats.wrong_version += 1
             self.last_v1_time = now

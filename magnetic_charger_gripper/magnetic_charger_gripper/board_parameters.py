@@ -1,4 +1,4 @@
-"""Writing the board's runtime parameters (protocol v2, no ROS).
+"""Writing the board's runtime parameters (protocol 2.1, no ROS).
 
 The board keeps its parameters in RAM: at every power-on the firmware
 defaults are back and the status frames' flag "defaults in effect" is set.
@@ -16,8 +16,8 @@ defaults are back and the status frames' flag "defaults in effect" is set.
   in force back (get), reports them and a degraded state, and is retried with
   an exponential backoff;
 - command frames are sent only when ``may_send`` allows it (the driver: the
-  link is up and the board reports the gripper OPEN, because a lost frame
-  start byte would turn the frame's 0x00 bytes into OPEN commands).
+  link is up with a fresh status frame, in any gripper state: in protocol 2.1
+  no frame, nor any part of one, is an open or close command).
 
 Open and close never wait for any of this: the sync only queues frames for
 the driver's single serial writer.
