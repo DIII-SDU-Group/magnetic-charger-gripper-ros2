@@ -137,6 +137,12 @@ class Px4State:
     def setpoint_age(self, now: Optional[float] = None) -> Optional[float]:
         return _age(self._now(now), self.setpoint_time)
 
+    def status_age(self, now: Optional[float] = None) -> Optional[float]:
+        return _age(self._now(now), self.status_time)
+
+    def land_age(self, now: Optional[float] = None) -> Optional[float]:
+        return _age(self._now(now), self.land_time)
+
     def armed(self, now: float) -> Optional[bool]:
         """Armed per a fresh vehicle status; None when unknown or stale."""
         age = _age(self._now(now), self.status_time)

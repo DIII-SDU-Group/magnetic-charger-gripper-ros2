@@ -468,6 +468,83 @@ def test_open_withdrawn_when_px4_lands_before_the_board_releases(harness):
     assert h.all_bytes().count(OPEN_CODE) <= 2  # the accepted write (and at most one resend in flight)
 
 
+def test_a_second_open_is_judged_on_a_fresh_px4_sample_not_the_last_decisions(harness):
+    """N61 in SIM: an OPEN refused on the thrust setpoint left over from the
+    previous OPEN decision (119 s old) while the board had reported OPEN in a
+    single, unconfirmed frame. The gate must take a fresh sample (or wait,
+    bounded, for one) whenever the board has not confirmed OPEN."""
+    h = harness
+    h.px4 = "flying"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    setpoint_topic = "/fmu/out/vehicle_local_position_setpoint"
+    # The first OPEN decision: a fresh setpoint, accepted; the board confirms.
+    first = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert first.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, first.message
+    h.board.gripper_status = GRIPPER_OPEN
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == GRIPPER_OPEN)
+    # The setpoint subscription goes away: its last sample is left behind and goes stale.
+    deadline = time.monotonic() + 12.0
+    while h.node.count_subscribers(setpoint_topic) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert h.node.count_subscribers(setpoint_topic) == 0
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE).gripper_command_response == 0
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    time.sleep(1.5)  # older than the gate's 1 s setpoint age
+
+    # The board reports OPEN in one frame (unconfirmed) and PX4 flies with
+    # thrust: the second OPEN must be judged on a fresh setpoint and accepted.
+    h.commanded.clear()
+    h.board.gripper_status = GRIPPER_OPEN
+    h.wait_commanded(lambda s: s.board_status == GRIPPER_OPEN, timeout=5.0)
+    second = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    assert second.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, second.message
+    assert "old" not in second.message
+
+
+def test_an_open_waits_bounded_for_fresh_px4_samples_instead_of_refusing_stale_ones(harness):
+    """Every PX4 gate input (status, land detector, thrust setpoint) stale:
+    the OPEN waits for fresh samples (at most 2 s) and is decided on them; with
+    PX4 silent it is refused after the wait, naming the stale input."""
+    h = harness
+    h.px4 = "flying"
+    h.start_node()
+    activate(h)
+    h.board.gripper_status = GRIPPER_CLOSED
+    h.wait_commanded(lambda s: s.command == GripperCommandState.COMMAND_CLOSE and s.board_status == GRIPPER_CLOSED)
+    h.px4_paused = True
+    time.sleep(3.0)  # every PX4 sample older than its gate age (2.5 s; setpoint 1 s)
+
+    resumed = []
+
+    def resume():
+        time.sleep(0.6)
+        resumed.append(time.monotonic())
+        h.px4_paused = False
+    threading.Thread(target=resume, daemon=True).start()
+    asked = time.monotonic()
+    accepted = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    took = time.monotonic() - asked
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, accepted.message
+    assert resumed and took < 4.0, took
+
+    # PX4 silent through the whole wait: refused, bounded, naming the stale sample.
+    assert h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_CLOSE).gripper_command_response == 0
+    time.sleep(0.5)
+    h.px4_paused = True
+    time.sleep(3.0)
+    asked = time.monotonic()
+    refused = h.gripper_command(GripperCommand.Request.GRIPPER_COMMAND_OPEN)
+    took = time.monotonic() - asked
+    assert refused.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_REFUSED
+    assert "old" in refused.message, refused.message
+    assert took < 5.0, took
+    h.px4_paused = False
+
+
 def test_bench_override(harness):
     h = harness
     h.px4 = "ground"

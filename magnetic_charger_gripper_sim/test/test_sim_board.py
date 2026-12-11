@@ -270,9 +270,10 @@ def test_the_driver_arms_latches_writes_parameters_and_never_opens_by_itself(h):
     h.px4 = "flying"
     time.sleep(0.5)
     accepted = h.command(True)
-    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS
+    assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, (
+        accepted.message, h.latch.commands, h.log("board")[-4000:], h.log("driver")[-4000:])
     h.wait(h.commanded, lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == 0, 8.0)
-    assert "open" in h.latch.since(mark)
+    assert "open" in h.latch.since(mark), (h.latch.commands, h.log("board")[-4000:], h.log("driver")[-3000:])
 
 
 def test_a_board_restart_resends_the_parameters_and_a_live_change_reaches_the_board(h):

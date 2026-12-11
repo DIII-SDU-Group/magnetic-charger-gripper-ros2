@@ -42,6 +42,13 @@ board and keeps that hold:
      thrust (`/fmu/out/vehicle_local_position_setpoint`, subscribed only while
      an OPEN is being decided or awaits the board's confirmation), or
   3. the bench override's window is open.
+
+  Unless the board has confirmed OPEN, an OPEN request (and a bench OPEN, for
+  the status and land samples) is judged on fresh PX4 samples only: for each
+  input whose last sample is older than 0.2 s (setpoint) or 1 s (status, land
+  detector), in vehicle time, it takes a new one, waiting at most 2 s in
+  total, and never judges a sample left over from an earlier decision. With
+  PX4 silent it is refused after the wait, naming the stale input.
 - **An accepted OPEN the board has not confirmed is withdrawn** (back to
   CLOSE) as soon as the gate stops holding, and reported when the board does
   not report open within 2.5 s.

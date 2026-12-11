@@ -115,9 +115,14 @@ SERIAL_RECONNECT_PERIOD_S = 1.0
 # An open port without a status frame for this long is closed and reopened
 # (a wedged adapter); nothing is written until the board reports again.
 SERIAL_SILENCE_REOPEN_S = 5.0
-# An OPEN request waits at most this long for PX4's thrust setpoint when it
-# is not subscribed yet; the subscription stays this long after it is needed.
-SETPOINT_WAIT_S = 1.0
+# An OPEN (and a bench OPEN) is judged on fresh PX4 samples only: a request
+# waits at most this long in total for a fresh sample of every gate input
+# whose last one is older than its fresh age (vehicle time), instead of
+# judging, and refusing on, a sample left over from an earlier decision. The
+# setpoint subscription stays this long after it is needed.
+PX4_FRESH_WAIT_S = 2.0
+SETPOINT_FRESH_AGE_S = 0.2
+STATUS_FRESH_AGE_S = 1.0
 SETPOINT_LINGER_S = 5.0
 # GripperCommandState is republished at least this often.
 COMMANDED_STATE_PERIOD_S = 1.0
@@ -861,21 +866,43 @@ class ChargerGripperNode(Node):
             self.destroy_subscription(self.setpoint_sub_)
             self.setpoint_sub_ = None
 
-    def _fresh_setpoint_for_open(self) -> None:
-        """Before deciding an OPEN the board does not allow by itself: a fresh PX4 thrust setpoint."""
+    def _fresh_px4_for_open(self, *, setpoint: bool = True) -> None:
+        """Before an OPEN the board does not allow by itself (it has not
+        confirmed OPEN): fresh PX4 samples for the gate, never one left over
+        from an earlier decision (the setpoint subscription lingers only
+        SETPOINT_LINGER_S; the status and land samples age while this
+        request holds the executor). Waits, bounded by PX4_FRESH_WAIT_S in
+        total, for a sample of each input older than its fresh age; the gate
+        then judges whatever is in hand. ``setpoint``: also PX4's thrust
+        setpoint (the flight gate; a bench OPEN needs only status and land)."""
         now = monotonic()
-        if self.controller_.board_fresh_status(now) == GripperStatus.GRIPPER_STATUS_OPEN:
-            return
-        self._update_setpoint_subscription(now, needed=True)
-        age = self.px4_.setpoint_age()
-        if age is not None and age <= 0.2:
-            return
-        # The executor is busy with this request: take one sample directly.
-        ok, msg = wait_for_message(
-            VehicleLocalPositionSetpoint, self, "/fmu/out/vehicle_local_position_setpoint",
-            qos_profile=qos_profile_sensor_data, time_to_wait=SETPOINT_WAIT_S)
-        if ok and msg is not None:
-            self._on_position_setpoint(msg)
+        if self.controller_.board_open_confirmed(now):
+            return  # the gate holds without PX4
+        if setpoint:
+            self._update_setpoint_subscription(now, needed=True)
+        deadline = now + PX4_FRESH_WAIT_S
+        inputs = [
+            (VehicleStatus, "/fmu/out/vehicle_status_v1", self.px4_.status_age, STATUS_FRESH_AGE_S,
+             lambda msg: self.px4_.on_vehicle_status(msg.arming_state, monotonic())),
+            (VehicleLandDetected, "/fmu/out/vehicle_land_detected", self.px4_.land_age, STATUS_FRESH_AGE_S,
+             lambda msg: self.px4_.on_land_detected(
+                 msg.landed, msg.maybe_landed, msg.ground_contact, msg.freefall, monotonic())),
+        ]
+        if setpoint:
+            inputs.insert(0, (VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint",
+                              self.px4_.setpoint_age, SETPOINT_FRESH_AGE_S, self._on_position_setpoint))
+        for message_type, topic, age_of, fresh_age, take in inputs:
+            age = age_of()
+            if age is not None and age <= fresh_age:
+                continue
+            remaining = deadline - monotonic()
+            if remaining <= 0.0:
+                return
+            # The executor is busy with this request: take one sample directly.
+            ok, msg = wait_for_message(message_type, self, topic, qos_profile=qos_profile_sensor_data,
+                                       time_to_wait=remaining)
+            if ok and msg is not None:
+                take(msg)
 
     def send_serial_gripper_cmd_callback(self):
         try:
@@ -1126,7 +1153,7 @@ class ChargerGripperNode(Node):
                 response.message = "the charger/gripper node is not configured"
                 return response
             if command == "open" and not operator_override and self.controller_.ready():
-                self._fresh_setpoint_for_open()
+                self._fresh_px4_for_open()
             code, message = self.controller_.request(command, monotonic(), operator_override=operator_override)
             self._update_setpoint_subscription(monotonic())
             if not self.controller_.link_up:
@@ -1154,6 +1181,8 @@ class ChargerGripperNode(Node):
                 response.response = RESPONSE_ERROR
                 response.message = "the charger/gripper node is not configured"
                 return response
+            if self.controller_.ready():
+                self._fresh_px4_for_open(setpoint=False)
             now = monotonic()
             context = None if self.bench_interlock_ is None else self.bench_interlock_.problem(now)
             code, message = self.controller_.bench_open(context, now)
