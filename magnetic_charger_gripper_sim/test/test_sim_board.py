@@ -25,7 +25,7 @@ from lifecycle_msgs.msg import Transition  # noqa: E402
 from lifecycle_msgs.srv import ChangeState, GetState  # noqa: E402
 from rcl_interfaces.msg import Parameter as ParameterMsg, ParameterType, ParameterValue  # noqa: E402
 from rcl_interfaces.srv import SetParameters  # noqa: E402
-from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.qos import (  # noqa: E402
     QoSDurabilityPolicy,
     QoSHistoryPolicy,
@@ -89,10 +89,12 @@ class Harness:
         self.link = tmp / "board"
         self.latch = FakeLatch()
         self.node = rclpy.create_node("sim_board_test")
-        self.executor = MultiThreadedExecutor()
+        # Single-threaded: rclpy's MultiThreadedExecutor held this process's
+        # GIL for seconds at a time, freezing the fake PX4 and the fake latch.
+        self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         threading.Thread(target=self.executor.spin, daemon=True).start()
-        self.px4 = "ground"
+        self._px4 = "ground"
         self.commanded, self.status, self.link_status = [], [], []
         self.node.create_subscription(GripperCommandState, "/payload/charger_gripper/gripper_commanded",
                                       self.commanded.append, LATCHED)
@@ -109,6 +111,16 @@ class Harness:
         self.node.create_timer(0.05, self._publish_px4)
         self.board = self.driver = None
         self.outputs = {}
+
+    @property
+    def px4(self) -> str:
+        return self._px4
+
+    @px4.setter
+    def px4(self, value: str) -> None:
+        """The fake PX4's state; like PX4, it publishes a change at once."""
+        self._px4 = value
+        self._publish_px4()
 
     def _publish_px4(self):
         status, land, setpoint = VehicleStatus(), VehicleLandDetected(), VehicleLocalPositionSetpoint()
@@ -193,6 +205,15 @@ class Harness:
         finally:
             self.node.destroy_client(client)
 
+    def latch_command(self, command: str, mark: float = 0.0, timeout: float = 5.0) -> bool:
+        """The fake Gazebo latch received ``command`` since ``mark`` (waits)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if command in self.latch.since(mark):
+                return True
+            time.sleep(0.05)
+        return command in self.latch.since(mark)
+
     def wait(self, what, predicate, timeout=10.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -273,7 +294,9 @@ def test_the_driver_arms_latches_writes_parameters_and_never_opens_by_itself(h):
     assert accepted.gripper_command_response == GripperCommand.Response.GRIPPER_COMMAND_RESPONSE_SUCCESS, (
         accepted.message, h.latch.commands, h.log("board")[-4000:], h.log("driver")[-4000:])
     h.wait(h.commanded, lambda s: s.command == GripperCommandState.COMMAND_OPEN and s.board_status == 0, 8.0)
-    assert "open" in h.latch.since(mark), (h.latch.commands, h.log("board")[-4000:], h.log("driver")[-3000:])
+    # The board's OPEN report (serial, then ROS) and its Gazebo "open" (gz-transport)
+    # take different paths: either may arrive first.
+    assert h.latch_command("open", mark), (h.latch.commands, h.log("board")[-4000:], h.log("driver")[-3000:])
 
 
 def test_a_board_restart_resends_the_parameters_and_a_live_change_reaches_the_board(h):
@@ -305,4 +328,4 @@ def test_a_false_latch_fault_reports_its_pattern(h):
     time.sleep(5.0)
     reported = [s.gripper_status for s in h.status]
     assert [1, 0, 1, 0] in [reported[i:i + 4] for i in range(len(reported))], reported
-    assert "open" in [command for _, command in h.latch.commands]  # the fault dropped the latch
+    assert h.latch_command("open")  # the fault dropped the latch

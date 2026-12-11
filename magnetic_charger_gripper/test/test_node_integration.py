@@ -28,7 +28,7 @@ import pytest
 rclpy = pytest.importorskip("rclpy")
 
 from lifecycle_msgs.srv import ChangeState, GetState  # noqa: E402
-from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.executors import SingleThreadedExecutor  # noqa: E402
 from rclpy.qos import (  # noqa: E402
     QoSDurabilityPolicy,
     QoSHistoryPolicy,
@@ -89,7 +89,11 @@ class Harness:
         self.process: subprocess.Popen | None = None
         self.logs: list[Path] = []
         self.node = rclpy.create_node("charger_gripper_integration_test")
-        self.executor = MultiThreadedExecutor()
+        # Single-threaded: rclpy's MultiThreadedExecutor held this process's
+        # GIL for up to 2 s at a time (measured 2026-12-11: 9 stalls of 0.4-1.9 s
+        # in two tests, none single-threaded), freezing the fake board's frames
+        # and the fake PX4 while the driver kept judging their ages.
+        self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         self.spinner = threading.Thread(target=self.executor.spin, daemon=True)
         self.spinner.start()
@@ -115,7 +119,7 @@ class Harness:
         self.setpoint_pub = self.node.create_publisher(
             VehicleLocalPositionSetpoint, "/fmu/out/vehicle_local_position_setpoint", qos_profile_sensor_data)
         self.interlock_pub = self.node.create_publisher(String, "/test/bench_interlock", latched)
-        self.px4 = "ground"
+        self._px4 = "ground"
         self.px4_paused = False  # True: PX4 publishes nothing
         self.interlock = INTERLOCK
         self.clock_pub = self.node.create_publisher(Clock, "/clock", 10)
@@ -136,6 +140,17 @@ class Harness:
                 self.clock_pub.publish(msg)
                 time.sleep(0.01)
         threading.Thread(target=run, daemon=True).start()
+
+    @property
+    def px4(self) -> str:
+        return self._px4
+
+    @px4.setter
+    def px4(self, value: str) -> None:
+        """The fake PX4's state; like PX4, it publishes a change at once (not
+        only on its next periodic sample)."""
+        self._px4 = value
+        self._publish_px4()
 
     def _publish_px4(self):
         if self.px4_paused:
